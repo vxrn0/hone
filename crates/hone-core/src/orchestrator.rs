@@ -1,0 +1,656 @@
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use anyhow::{Context, Result};
+use chrono::Utc;
+use serde::Serialize;
+use tempfile::NamedTempFile;
+
+use crate::config::{HoneConfig, QuantizationKind, TrainerAlgorithm, TrainerBackend};
+use crate::curation::{
+    curate_batch_v2, needs_dynamic_resample, write_batch_v2_atomic, CurationResult, ReplayBuffer,
+    DEFAULT_REPLAY_MAX_ENTRIES,
+};
+use crate::gate::{GateDecision, RetentionGate};
+use crate::hardware::HardwareProfile;
+use crate::inference::{GenerateRequest, InferenceEngine, LoraCapability};
+use crate::ledger::{GenerationLedger, GenerationStatus, LedgerEntry};
+use crate::types::{
+    aggregate_reports, load_tasks_jsonl, AggregatedMetrics, Rollout, Task, VerificationReport,
+    VerifierPipeline,
+};
+
+#[derive(Debug, Clone)]
+pub struct StepSummary {
+    pub generation: u64,
+    pub accepted: bool,
+    pub curation: CurationResult,
+    pub train_metrics: hone_trainer::TrainMetrics,
+    pub decision: GateDecision,
+    pub baseline_metrics: AggregatedMetrics,
+    pub candidate_metrics: AggregatedMetrics,
+}
+
+/// Deterministically selects a rotating batch of tasks starting at index 0 on generation 1.
+pub fn select_task_batch(tasks: &[Task], generation: u64, limit: Option<usize>) -> Vec<Task> {
+    if tasks.is_empty() {
+        return Vec::new();
+    }
+    let len = tasks.len();
+    let take = limit.unwrap_or(len).min(len).max(1);
+    let step = (generation.saturating_sub(1) as usize) % len;
+    let offset = (step * (take % len)) % len;
+    (0..take)
+        .map(|i| tasks[(offset + i) % len].clone())
+        .collect()
+}
+
+/// Executes `f` across `items` with bounded thread concurrency while preserving input order.
+pub fn run_parallel<T, U, F>(items: &[T], concurrency: usize, f: F) -> Result<Vec<U>>
+where
+    T: Sync,
+    U: Send,
+    F: Fn(usize, &T) -> Result<U> + Sync,
+{
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let workers = concurrency.max(1).min(items.len().max(1));
+    let next_idx = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<Result<U>>>> = (0..items.len()).map(|_| Mutex::new(None)).collect();
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= items.len() {
+                    break;
+                }
+                let result = f(idx, &items[idx]);
+                *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+            });
+        }
+    });
+
+    let mut out = Vec::with_capacity(items.len());
+    for slot in slots {
+        let result = slot
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .expect("parallel worker slot must be populated");
+        out.push(result?);
+    }
+    Ok(out)
+}
+
+/// Evaluates all `(task, sample_idx)` pairs in parallel using greedy evaluation decoding.
+pub fn evaluate_suite(
+    cfg: &HoneConfig,
+    tasks: &[Task],
+    engine: &dyn InferenceEngine,
+    verifier: &dyn VerifierPipeline,
+) -> Result<Vec<VerificationReport>> {
+    let pairs: Vec<(&Task, usize)> = tasks
+        .iter()
+        .flat_map(|task| (0..cfg.inference.eval_samples).map(move |sample_idx| (task, sample_idx)))
+        .collect();
+
+    run_parallel(
+        &pairs,
+        cfg.inference.concurrency,
+        |_, &(task, sample_idx)| {
+            let req = GenerateRequest::from_task(task, &cfg.inference, sample_idx, true);
+            let resp = engine.generate(&req)?;
+            let rollout = resp.into_rollout(&task.id, &task.prompt);
+            Ok(verifier.verify(task, &rollout))
+        },
+    )
+}
+
+pub type RolloutGroup = (Task, Vec<(Rollout, VerificationReport)>);
+
+/// Collects rollout groups per task with algorithm-aware dynamic resampling.
+pub fn collect_train_groups(
+    cfg: &HoneConfig,
+    tasks: &[Task],
+    engine: &dyn InferenceEngine,
+    verifier: &dyn VerifierPipeline,
+) -> Result<Vec<RolloutGroup>> {
+    run_parallel(tasks, cfg.inference.concurrency, |_, task| {
+        let mut samples = Vec::new();
+        let mut reports = Vec::new();
+        let mut sample_idx = 0usize;
+        let max_attempts = cfg.inference.max_rollout_attempts.max(1);
+
+        for _ in 0..max_attempts {
+            for _ in 0..cfg.inference.samples_per_task {
+                let req = GenerateRequest::from_task(task, &cfg.inference, sample_idx, false);
+                sample_idx += 1;
+                let resp = engine.generate(&req)?;
+                let rollout = resp.into_rollout(&task.id, &task.prompt);
+                let report = verifier.verify(task, &rollout);
+                reports.push(report.clone());
+                samples.push((rollout, report));
+            }
+            if !needs_dynamic_resample(&reports, cfg.training.algorithm) {
+                break;
+            }
+        }
+
+        Ok((task.clone(), samples))
+    })
+}
+
+fn map_trainer_backend(
+    backend: TrainerBackend,
+    hw: &HardwareProfile,
+) -> hone_trainer::TrainerBackend {
+    let resolved = match backend {
+        TrainerBackend::Auto => hw.recommend_trainer_backend(),
+        explicit => explicit,
+    };
+    match resolved {
+        TrainerBackend::Auto => hone_trainer::TrainerBackend::Auto,
+        TrainerBackend::Soup => hone_trainer::TrainerBackend::Soup,
+        TrainerBackend::Unsloth => hone_trainer::TrainerBackend::Unsloth,
+        TrainerBackend::Lorasmith => hone_trainer::TrainerBackend::Lorasmith,
+        TrainerBackend::MlxLmLora => hone_trainer::TrainerBackend::MlxLmLora,
+        TrainerBackend::Oumi => hone_trainer::TrainerBackend::Oumi,
+        TrainerBackend::Verl => hone_trainer::TrainerBackend::Verl,
+        TrainerBackend::External => hone_trainer::TrainerBackend::External,
+        TrainerBackend::Mock => hone_trainer::TrainerBackend::Mock,
+    }
+}
+
+fn map_train_algorithm(algorithm: TrainerAlgorithm) -> hone_trainer::TrainAlgorithm {
+    match algorithm {
+        TrainerAlgorithm::Rft => hone_trainer::TrainAlgorithm::Rft,
+        TrainerAlgorithm::Dpo => hone_trainer::TrainAlgorithm::Dpo,
+        TrainerAlgorithm::Grpo => hone_trainer::TrainAlgorithm::Grpo,
+        TrainerAlgorithm::Orpo => hone_trainer::TrainAlgorithm::Orpo,
+        TrainerAlgorithm::Ppo => hone_trainer::TrainAlgorithm::Ppo,
+        TrainerAlgorithm::Dapo => hone_trainer::TrainAlgorithm::Dapo,
+    }
+}
+
+fn map_quantization(quantization: QuantizationKind) -> hone_trainer::QuantizationKind {
+    match quantization {
+        QuantizationKind::None => hone_trainer::QuantizationKind::None,
+        QuantizationKind::FourBit => hone_trainer::QuantizationKind::FourBit,
+        QuantizationKind::EightBit => hone_trainer::QuantizationKind::EightBit,
+    }
+}
+
+/// Builds a concrete `hone_trainer::TrainJob` from hone configuration, hardware profile, and paths.
+pub fn build_train_job(
+    cfg: &HoneConfig,
+    hw: &HardwareProfile,
+    lora_cap: LoraCapability,
+    batch_path: &Path,
+    output_adapter_dir: &Path,
+    metrics_path: &Path,
+    resume_adapter_dir: Option<PathBuf>,
+) -> hone_trainer::TrainJob {
+    let export_gguf_path = matches!(
+        lora_cap,
+        LoraCapability::RestartWithGguf | LoraCapability::OllamaModelfile
+    )
+    .then(|| output_adapter_dir.join("adapter.gguf"));
+
+    hone_trainer::TrainJob {
+        backend: map_trainer_backend(cfg.training.backend, hw),
+        algorithm: map_train_algorithm(cfg.training.algorithm),
+        model_name: cfg.model.name.clone(),
+        checkpoint_path: cfg.model.checkpoint_path.clone(),
+        resume_adapter_dir,
+        batch_path: batch_path.to_path_buf(),
+        output_adapter_dir: output_adapter_dir.to_path_buf(),
+        metrics_path: metrics_path.to_path_buf(),
+        export_gguf_path,
+        quantization: map_quantization(cfg.training.quantization),
+        lora_rank: cfg.training.lora.rank,
+        lora_alpha: cfg.training.lora.alpha,
+        lora_dropout: cfg.training.lora.dropout,
+        target_modules: cfg.training.lora.target_modules.clone(),
+        learning_rate: cfg.training.learning_rate,
+        epochs: cfg.training.epochs,
+        batch_size: cfg.training.batch_size,
+        grad_accum_steps: cfg.training.grad_accum_steps,
+        max_seq_len: cfg.training.max_seq_len,
+        kl_beta: cfg.training.kl_beta,
+        stream_layers: cfg.training.stream_layers,
+        python_bin: None,
+        tool_bin: None,
+        external_cmd: cfg.training.external_cmd.clone(),
+        extra_env: Default::default(),
+    }
+}
+
+pub struct Orchestrator<'a> {
+    cfg: &'a HoneConfig,
+    hw: &'a HardwareProfile,
+    engine: &'a dyn InferenceEngine,
+    verifier: &'a dyn VerifierPipeline,
+    ledger: GenerationLedger,
+}
+
+impl<'a> Orchestrator<'a> {
+    /// Creates an orchestrator and opens the generation ledger under `cfg.work_dir`.
+    pub fn new(
+        cfg: &'a HoneConfig,
+        hw: &'a HardwareProfile,
+        engine: &'a dyn InferenceEngine,
+        verifier: &'a dyn VerifierPipeline,
+    ) -> Result<Self> {
+        let ledger = GenerationLedger::open(&cfg.work_dir)?;
+        Ok(Self {
+            cfg,
+            hw,
+            engine,
+            verifier,
+            ledger,
+        })
+    }
+
+    /// Loads the active generation's eval reports if present, otherwise evaluates and records Gen 0.
+    pub fn ensure_baseline(&self, eval_tasks: &[Task]) -> Result<Vec<VerificationReport>> {
+        if let Some(active) = self.ledger.read_active()? {
+            let active_eval_path = self
+                .generation_dir(active.generation)
+                .join("eval_reports.json");
+            if active_eval_path.is_file() {
+                return read_reports_json(&active_eval_path);
+            }
+        }
+
+        let reports = evaluate_suite(self.cfg, eval_tasks, self.engine, self.verifier)?;
+        let gen0_eval_path = self.generation_dir(0).join("eval_reports.json");
+        write_json_atomic(&gen0_eval_path, &reports)?;
+
+        if self.ledger.read_entries()?.is_empty() {
+            let entry = LedgerEntry {
+                generation: 0,
+                parent_generation: None,
+                status: GenerationStatus::Accepted,
+                adapter_path: None,
+                config_hash: self.cfg.canonical_hash()?,
+                metrics: aggregate_reports(&reports),
+                notes: "baseline".to_string(),
+                timestamp: Utc::now(),
+            };
+            self.ledger.record_generation(&entry)?;
+        }
+
+        Ok(reports)
+    }
+
+    /// Runs one end-to-end self-improvement generation step (rollout -> curate -> train -> gate).
+    pub fn run_step(&self, max_train_tasks: Option<usize>) -> Result<StepSummary> {
+        let train_tasks = load_tasks_jsonl(&self.cfg.data.train_tasks)?;
+        let eval_tasks = load_tasks_jsonl(&self.cfg.data.eval_tasks)?;
+        let baseline_reports = self.ensure_baseline(&eval_tasks)?;
+
+        let gen_id = self.ledger.next_generation_id()?;
+        let prev_active = self.ledger.read_active()?;
+        let prev_adapter = prev_active
+            .as_ref()
+            .and_then(|active| active.adapter_path.clone());
+
+        let gen_dir = self.generation_dir(gen_id);
+        let adapter_dir = gen_dir.join("adapter");
+        let batch_path = gen_dir.join("batch_v2.json");
+        let metrics_path = gen_dir.join("train_metrics.json");
+        let retention_path = gen_dir.join("retention_report.json");
+        let eval_path = gen_dir.join("eval_reports.json");
+
+        let selected_tasks = select_task_batch(&train_tasks, gen_id, max_train_tasks);
+        let groups = collect_train_groups(self.cfg, &selected_tasks, self.engine, self.verifier)?;
+
+        let replay_pool = ReplayBuffer::load(&self.cfg.data.replay_buffer_path)?;
+        let curation = curate_batch_v2(
+            &groups,
+            self.cfg.training.algorithm,
+            &replay_pool,
+            self.cfg.data.replay_ratio,
+            gen_id,
+        );
+        write_batch_v2_atomic(&curation.batch, &batch_path)?;
+        ReplayBuffer::append_passing(
+            &self.cfg.data.replay_buffer_path,
+            &curation.batch.items,
+            DEFAULT_REPLAY_MAX_ENTRIES,
+        )?;
+
+        let job = build_train_job(
+            self.cfg,
+            self.hw,
+            self.engine.lora_capability(),
+            &batch_path,
+            &adapter_dir,
+            &metrics_path,
+            prev_adapter.clone(),
+        );
+
+        self.engine.prepare_for_training()?;
+        let train_metrics = match hone_trainer::run_training_job(&job) {
+            Ok(metrics) => {
+                self.engine
+                    .resume_after_training(Some(&metrics.adapter_path))?;
+                metrics
+            }
+            Err(err) => {
+                let _ = self.engine.resume_after_training(prev_adapter.as_deref());
+                return Err(err);
+            }
+        };
+
+        let candidate_reports = evaluate_suite(self.cfg, &eval_tasks, self.engine, self.verifier)?;
+        write_json_atomic(&eval_path, &candidate_reports)?;
+
+        let decision =
+            RetentionGate::evaluate_reports(&self.cfg.gate, &baseline_reports, &candidate_reports);
+        RetentionGate::write_report_json(&decision, &retention_path)?;
+
+        let baseline_metrics = aggregate_reports(&baseline_reports);
+        let candidate_metrics = aggregate_reports(&candidate_reports);
+        let parent_generation = prev_active.as_ref().map(|a| a.generation);
+        let config_hash = self.cfg.canonical_hash()?;
+
+        if decision.accepted {
+            let entry = LedgerEntry {
+                generation: gen_id,
+                parent_generation,
+                status: GenerationStatus::Accepted,
+                adapter_path: Some(train_metrics.adapter_path.clone()),
+                config_hash,
+                metrics: candidate_metrics.clone(),
+                notes: format!("accepted (delta={:+.4})", decision.overall_delta),
+                timestamp: Utc::now(),
+            };
+            self.ledger.record_generation(&entry)?;
+        } else {
+            self.engine.resume_after_training(prev_adapter.as_deref())?;
+            let entry = LedgerEntry {
+                generation: gen_id,
+                parent_generation,
+                status: GenerationStatus::Failed,
+                adapter_path: Some(train_metrics.adapter_path.clone()),
+                config_hash,
+                metrics: candidate_metrics.clone(),
+                notes: decision.reasons.join("; "),
+                timestamp: Utc::now(),
+            };
+            self.ledger.record_generation(&entry)?;
+        }
+
+        Ok(StepSummary {
+            generation: gen_id,
+            accepted: decision.accepted,
+            curation,
+            train_metrics,
+            decision,
+            baseline_metrics,
+            candidate_metrics,
+        })
+    }
+
+    fn generation_dir(&self, generation: u64) -> PathBuf {
+        self.cfg
+            .work_dir
+            .join("generations")
+            .join(format!("gen_{generation}"))
+    }
+}
+
+fn read_reports_json(path: &Path) -> Result<Vec<VerificationReport>> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("failed to read eval reports {}", path.display()))?;
+    serde_json::from_str(&raw)
+        .with_context(|| format!("failed to parse eval reports {}", path.display()))
+}
+
+fn write_json_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<()> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create directory {}", parent.display()))?;
+
+    let mut json = serde_json::to_string_pretty(value)
+        .with_context(|| format!("failed to serialize JSON for {}", path.display()))?;
+    json.push('\n');
+
+    let mut tmp = NamedTempFile::new_in(parent)
+        .with_context(|| format!("failed to create temp file in {}", parent.display()))?;
+    tmp.write_all(json.as_bytes())
+        .with_context(|| format!("failed to write temp file for {}", path.display()))?;
+    tmp.as_file()
+        .sync_all()
+        .with_context(|| format!("failed to sync temp file for {}", path.display()))?;
+    tmp.persist(path)
+        .map_err(|e| e.error)
+        .with_context(|| format!("failed to persist {}", path.display()))?;
+
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::config::InferenceBackendKind;
+    use crate::inference::{GenerateResponse, MockInferenceEngine};
+    use crate::types::split_think_and_answer;
+    use tempfile::TempDir;
+
+    struct StubJsonVerifier;
+
+    impl VerifierPipeline for StubJsonVerifier {
+        fn verify(&self, task: &Task, rollout: &Rollout) -> VerificationReport {
+            let (_think, answer, unclosed) = split_think_and_answer(&rollout.raw_output);
+            let starts_with_think = rollout.raw_output.trim_start().starts_with("<think>");
+            let valid_json = serde_json::from_str::<serde_json::Value>(&answer).is_ok();
+            let passed =
+                starts_with_think && !unclosed && valid_json && rollout.tool_calls.is_empty();
+            let reward = if passed { 1.0 } else { 0.0 };
+
+            VerificationReport {
+                task_id: task.id.clone(),
+                overall_reward: reward,
+                hard_pass: passed,
+                outcomes: Vec::new(),
+                sub_metrics: BTreeMap::from([("strict_if.score".to_string(), reward)]),
+            }
+        }
+    }
+
+    struct RegressingAfterTrainEngine {
+        normal: MockInferenceEngine,
+        regressed: MockInferenceEngine,
+        use_regressed: Mutex<bool>,
+    }
+
+    impl RegressingAfterTrainEngine {
+        fn new() -> Self {
+            Self {
+                normal: MockInferenceEngine::with_regress(None, false),
+                regressed: MockInferenceEngine::with_regress(None, true),
+                use_regressed: Mutex::new(false),
+            }
+        }
+
+        fn active_adapter(&self) -> Option<PathBuf> {
+            self.normal.active_adapter()
+        }
+    }
+
+    impl InferenceEngine for RegressingAfterTrainEngine {
+        fn name(&self) -> &str {
+            "mock_regress_after_train"
+        }
+
+        fn lora_capability(&self) -> LoraCapability {
+            self.normal.lora_capability()
+        }
+
+        fn health_check(&self) -> Result<()> {
+            self.normal.health_check()
+        }
+
+        fn generate(&self, req: &GenerateRequest) -> Result<GenerateResponse> {
+            if *self.use_regressed.lock().unwrap_or_else(|e| e.into_inner()) {
+                self.regressed.generate(req)
+            } else {
+                self.normal.generate(req)
+            }
+        }
+
+        fn prepare_for_training(&self) -> Result<()> {
+            self.normal.prepare_for_training()
+        }
+
+        fn resume_after_training(&self, adapter_dir: Option<&Path>) -> Result<()> {
+            *self.use_regressed.lock().unwrap_or_else(|e| e.into_inner()) = adapter_dir.is_some();
+            self.normal.resume_after_training(adapter_dir)
+        }
+    }
+
+    fn make_task(id: &str) -> Task {
+        Task {
+            id: id.to_string(),
+            domain: Default::default(),
+            prompt: format!("Return JSON for {id}"),
+            system_prompt: None,
+            messages: Vec::new(),
+            constraints: Default::default(),
+            sandbox: None,
+            metadata: serde_json::Value::Null,
+        }
+    }
+
+    fn write_tasks_jsonl(path: &Path, tasks: &[Task]) {
+        let mut payload = String::new();
+        for task in tasks {
+            payload.push_str(&serde_json::to_string(task).unwrap());
+            payload.push('\n');
+        }
+        fs::write(path, payload).unwrap();
+    }
+
+    fn test_config(root: &Path) -> HoneConfig {
+        use crate::config::{DataConfig, InferenceConfig, TrainingConfig};
+        let work_dir = root.join(".hone");
+        HoneConfig {
+            work_dir: work_dir.clone(),
+            data: DataConfig {
+                train_tasks: root.join("train.jsonl"),
+                eval_tasks: root.join("eval.jsonl"),
+                replay_buffer_path: work_dir.join("replay.jsonl"),
+                ..Default::default()
+            },
+            inference: InferenceConfig {
+                backend: InferenceBackendKind::Mock,
+                concurrency: 2,
+                ..Default::default()
+            },
+            training: TrainingConfig {
+                backend: TrainerBackend::Mock,
+                algorithm: TrainerAlgorithm::Rft,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn test_hw() -> HardwareProfile {
+        HardwareProfile::from_components("linux", "x86_64", 8, 32_768, 24_576, vec![], false)
+    }
+
+    #[test]
+    fn select_task_batch_starts_at_zero_and_wraps_deterministically() {
+        let tasks: Vec<Task> = (0..5).map(|i| make_task(&format!("t{i}"))).collect();
+        let ids = |batch: Vec<Task>| -> Vec<String> { batch.into_iter().map(|t| t.id).collect() };
+
+        assert_eq!(ids(select_task_batch(&tasks, 1, Some(2))), vec!["t0", "t1"]);
+        assert_eq!(ids(select_task_batch(&tasks, 2, Some(2))), vec!["t2", "t3"]);
+        assert_eq!(ids(select_task_batch(&tasks, 3, Some(2))), vec!["t4", "t0"]);
+        assert_eq!(ids(select_task_batch(&tasks, 4, Some(2))), vec!["t1", "t2"]);
+        assert!(select_task_batch(&[], 1, Some(2)).is_empty());
+    }
+
+    #[test]
+    fn run_step_accepts_improved_candidate_and_writes_artifacts() {
+        let dir = TempDir::new().unwrap();
+        let cfg = test_config(dir.path());
+        let hw = test_hw();
+        write_tasks_jsonl(&cfg.data.train_tasks, &[make_task("t0"), make_task("t1")]);
+        write_tasks_jsonl(&cfg.data.eval_tasks, &[make_task("t0"), make_task("t1")]);
+
+        let engine = MockInferenceEngine::with_regress(None, false);
+        let verifier = StubJsonVerifier;
+        let orchestrator = Orchestrator::new(&cfg, &hw, &engine, &verifier).unwrap();
+
+        let summary = orchestrator.run_step(None).unwrap();
+        assert_eq!(summary.generation, 1);
+        assert!(summary.accepted);
+        assert!(summary.decision.accepted);
+        assert!((summary.baseline_metrics.mean_reward - 0.5).abs() < 1e-9);
+        assert!((summary.candidate_metrics.mean_reward - 1.0).abs() < 1e-9);
+
+        let gen1 = cfg.work_dir.join("generations/gen_1");
+        assert!(gen1.join("batch_v2.json").is_file());
+        assert!(gen1.join("retention_report.json").is_file());
+        assert!(gen1.join("adapter/adapter_model.safetensors").is_file());
+        assert!(cfg.data.replay_buffer_path.is_file());
+
+        let ledger = GenerationLedger::open(&cfg.work_dir).unwrap();
+        let entries = ledger.read_entries().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].generation, 0);
+        assert_eq!(entries[0].status, GenerationStatus::Accepted);
+        assert_eq!(entries[1].generation, 1);
+        assert_eq!(entries[1].status, GenerationStatus::Accepted);
+        assert_eq!(ledger.read_active().unwrap().unwrap().generation, 1);
+    }
+
+    #[test]
+    fn run_step_rejects_regressed_candidate_and_rolls_back_adapter() {
+        let dir = TempDir::new().unwrap();
+        let cfg = test_config(dir.path());
+        let hw = test_hw();
+        let tasks = [make_task("t0"), make_task("t1")];
+        write_tasks_jsonl(&cfg.data.train_tasks, &tasks);
+        write_tasks_jsonl(&cfg.data.eval_tasks, &tasks);
+
+        let engine = RegressingAfterTrainEngine::new();
+        let verifier = StubJsonVerifier;
+        let orchestrator = Orchestrator::new(&cfg, &hw, &engine, &verifier).unwrap();
+
+        let summary = orchestrator.run_step(None).unwrap();
+        assert_eq!(summary.generation, 1);
+        assert!(!summary.accepted);
+        assert!(!summary.decision.accepted);
+        assert!((summary.baseline_metrics.mean_reward - 0.5).abs() < 1e-9);
+        assert!((summary.candidate_metrics.mean_reward - 0.0).abs() < 1e-9);
+        assert_eq!(engine.active_adapter(), None);
+
+        let ledger = GenerationLedger::open(&cfg.work_dir).unwrap();
+        let active = ledger.read_active().unwrap().unwrap();
+        assert_eq!(active.generation, 0);
+        assert_eq!(active.adapter_path, None);
+
+        let entries = ledger.read_entries().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].generation, 1);
+        assert_eq!(entries[1].status, GenerationStatus::Failed);
+    }
+}
