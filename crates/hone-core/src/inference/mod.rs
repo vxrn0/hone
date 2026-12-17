@@ -1,9 +1,10 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{DecodingParams, InferenceConfig};
+use crate::config::{DecodingParams, HoneConfig, InferenceBackendKind, InferenceConfig};
+use crate::hardware::HardwareProfile;
 use crate::types::{
     estimate_tokens, split_think_and_answer, ChatMessage, Rollout, Task, ToolCallRecord,
 };
@@ -13,12 +14,14 @@ pub mod managed;
 pub mod mock;
 pub mod openai_compat;
 pub mod profiles_gguf;
+pub mod profiles_platform;
 
 pub use exllamav3::ExllamaV3Profile;
 pub use managed::{resolve_gguf_lora, ManagedServerEngine, ServerLaunchSpec, ServerProfile};
 pub use mock::MockInferenceEngine;
 pub use openai_compat::OpenAiCompatEngine;
 pub use profiles_gguf::{AvalonProfile, LlamaCppProfile, StrataProfile};
+pub use profiles_platform::{BasaltProfile, HalogenProfile, MlxProfile, OllamaEngine};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -103,6 +106,61 @@ pub trait InferenceEngine: Send + Sync {
     }
 }
 
+pub fn build_inference_engine(
+    cfg: &HoneConfig,
+    hw: &HardwareProfile,
+    initial_adapter: Option<PathBuf>,
+) -> Result<Box<dyn InferenceEngine>> {
+    let backend = match cfg.inference.backend {
+        InferenceBackendKind::Auto => hw.recommend_inference_backend(),
+        explicit => explicit,
+    };
+
+    match backend {
+        InferenceBackendKind::Auto => {
+            anyhow::bail!("auto inference backend could not be resolved")
+        }
+        InferenceBackendKind::Mock => Ok(Box::new(MockInferenceEngine::new(initial_adapter))),
+        InferenceBackendKind::OpenaiCompat => Ok(Box::new(OpenAiCompatEngine::from_config(cfg))),
+        InferenceBackendKind::Ollama => Ok(Box::new(OllamaEngine::from_config(cfg))),
+        InferenceBackendKind::LlamaCpp => Ok(Box::new(ManagedServerEngine::new(
+            Box::new(LlamaCppProfile),
+            cfg.clone(),
+            initial_adapter,
+        )?)),
+        InferenceBackendKind::Strata => Ok(Box::new(ManagedServerEngine::new(
+            Box::new(StrataProfile),
+            cfg.clone(),
+            initial_adapter,
+        )?)),
+        InferenceBackendKind::Avalon => Ok(Box::new(ManagedServerEngine::new(
+            Box::new(AvalonProfile),
+            cfg.clone(),
+            initial_adapter,
+        )?)),
+        InferenceBackendKind::ExllamaV3 => Ok(Box::new(ManagedServerEngine::new(
+            Box::new(ExllamaV3Profile),
+            cfg.clone(),
+            initial_adapter,
+        )?)),
+        InferenceBackendKind::Basalt => Ok(Box::new(ManagedServerEngine::new(
+            Box::new(BasaltProfile),
+            cfg.clone(),
+            initial_adapter,
+        )?)),
+        InferenceBackendKind::Halogen => Ok(Box::new(ManagedServerEngine::new(
+            Box::new(HalogenProfile),
+            cfg.clone(),
+            initial_adapter,
+        )?)),
+        InferenceBackendKind::Mlx => Ok(Box::new(ManagedServerEngine::new(
+            Box::new(MlxProfile),
+            cfg.clone(),
+            initial_adapter,
+        )?)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,5 +209,36 @@ mod tests {
         assert_eq!(rollout.mean_logprob, Some(-0.25));
         assert_eq!(rollout.token_ids, Some(vec![10, 20]));
         assert_eq!(rollout.token_logprobs, Some(vec![-0.1, -0.4]));
+    }
+
+    #[test]
+    fn build_inference_engine_constructs_and_resolves_auto() {
+        let cpu_hw =
+            HardwareProfile::from_components("linux", "x86_64", 8, 32_768, 16_384, vec![], false);
+        let apple_hw =
+            HardwareProfile::from_components("macos", "aarch64", 12, 65_536, 48_000, vec![], false);
+
+        let mut cfg = HoneConfig::default();
+        cfg.inference.backend = InferenceBackendKind::Mock;
+        let mock = build_inference_engine(&cfg, &cpu_hw, None).unwrap();
+        assert_eq!(mock.name(), "mock");
+
+        cfg.inference.backend = InferenceBackendKind::OpenaiCompat;
+        let compat = build_inference_engine(&cfg, &cpu_hw, None).unwrap();
+        assert_eq!(compat.name(), "openai_compat");
+
+        cfg.inference.backend = InferenceBackendKind::Ollama;
+        let ollama = build_inference_engine(&cfg, &cpu_hw, None).unwrap();
+        assert_eq!(ollama.name(), "ollama");
+        assert_eq!(ollama.lora_capability(), LoraCapability::OllamaModelfile);
+
+        cfg.inference.backend = InferenceBackendKind::Auto;
+        let auto_apple = build_inference_engine(&cfg, &apple_hw, None).unwrap();
+        assert_eq!(auto_apple.name(), "mlx");
+        assert_ne!(auto_apple.name(), "mock");
+
+        let auto_cpu = build_inference_engine(&cfg, &cpu_hw, None).unwrap();
+        assert_eq!(auto_cpu.name(), "llama_cpp");
+        assert_ne!(auto_cpu.name(), "mock");
     }
 }
