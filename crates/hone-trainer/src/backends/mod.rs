@@ -2,6 +2,7 @@
 
 pub mod mock;
 pub mod soup;
+pub mod unsloth;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -238,6 +239,7 @@ pub fn run_training_job(job: &TrainJob) -> Result<TrainMetrics> {
     match job.backend {
         TrainerBackend::Mock => mock::run(job),
         TrainerBackend::Soup => soup::run(job),
+        TrainerBackend::Unsloth => unsloth::run(job),
         TrainerBackend::Auto => {
             bail!("TrainerBackend::Auto must be resolved to a concrete backend before execution")
         }
