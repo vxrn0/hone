@@ -32,6 +32,14 @@ impl RuntimeManager {
         self.venvs_dir().join(name)
     }
 
+    pub fn venv_marker(&self, name: &str) -> PathBuf {
+        self.venv_dir(name).join(".installed")
+    }
+
+    pub fn is_venv_installed(&self, name: &str) -> bool {
+        self.venv_python(name).is_file() && self.venv_marker(name).is_file()
+    }
+
     pub fn venv_python(&self, name: &str) -> PathBuf {
         self.venv_bin_dir(name).join(exe_name("python"))
     }
@@ -83,6 +91,7 @@ impl RuntimeManager {
     pub fn uv_create_venv_args(&self, name: &str) -> Vec<String> {
         vec![
             "venv".to_string(),
+            "--allow-existing".to_string(),
             self.venv_dir(name).to_string_lossy().into_owned(),
         ]
     }
@@ -205,6 +214,7 @@ mod tests {
             rt.uv_create_venv_args("unsloth"),
             vec![
                 "venv".to_string(),
+                "--allow-existing".to_string(),
                 work.join("venvs/unsloth").to_string_lossy().into_owned()
             ]
         );

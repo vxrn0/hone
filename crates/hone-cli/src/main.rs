@@ -191,13 +191,24 @@ pub fn resolve_config_paths(cfg: &mut HoneConfig, config_path: &Path) {
     }
 }
 
-fn load_config(config: Option<&Path>) -> Result<HoneConfig> {
-    let path = config
+fn absolutize_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn load_config(config: Option<&Path>) -> Result<(HoneConfig, PathBuf)> {
+    let raw = config
         .map(PathBuf::from)
         .unwrap_or_else(resolve_default_config_path);
-    let mut cfg = HoneConfig::from_file(&path)?;
-    resolve_config_paths(&mut cfg, &path);
-    Ok(cfg)
+    let resolved = absolutize_path(&raw);
+    let mut cfg = HoneConfig::from_file(&resolved)?;
+    resolve_config_paths(&mut cfg, &resolved);
+    Ok((cfg, resolved))
 }
 
 fn infer_project_name(project: Option<String>, target_dir: &Path) -> String {
@@ -263,7 +274,7 @@ fn cmd_init(
 }
 
 fn cmd_setup(config: Option<&Path>, dry_run: bool) -> Result<()> {
-    let cfg = load_config(config)?;
+    let (cfg, _) = load_config(config)?;
     let hw = detect_hardware();
     let plan = build_setup_plan(&cfg, &hw);
     println!(
@@ -282,7 +293,7 @@ fn cmd_setup(config: Option<&Path>, dry_run: bool) -> Result<()> {
 }
 
 fn cmd_doctor(config: Option<&Path>, json_out: bool) -> Result<()> {
-    let cfg = load_config(config)?;
+    let (cfg, _) = load_config(config)?;
     let report = run_doctor(&cfg);
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -296,7 +307,7 @@ fn cmd_doctor(config: Option<&Path>, json_out: bool) -> Result<()> {
 }
 
 fn cmd_plan(config: Option<&Path>, json_out: bool) -> Result<()> {
-    let cfg = load_config(config)?;
+    let (cfg, _) = load_config(config)?;
     let hw = detect_hardware();
     let plan = plan_memory_tiers(&cfg, &hw)?;
     if json_out {
@@ -327,25 +338,27 @@ fn cmd_plan(config: Option<&Path>, json_out: bool) -> Result<()> {
 }
 
 fn cmd_step(config: Option<&Path>, max_tasks: Option<usize>, json_out: bool) -> Result<()> {
-    let cfg = load_config(config)?;
+    let (cfg, config_path) = load_config(config)?;
     let hw = detect_hardware();
     let ledger = GenerationLedger::open(&cfg.work_dir)?;
     let active_adapter = ledger.read_active()?.and_then(|a| a.adapter_path);
     let engine = build_inference_engine(&cfg, &hw, active_adapter)?;
     let verifier = build_verifier_pipeline(&cfg.verifiers);
-    let orchestrator = Orchestrator::new(&cfg, &hw, engine.as_ref(), &verifier)?;
+    let orchestrator =
+        Orchestrator::new(&cfg, &hw, engine.as_ref(), &verifier)?.with_config_path(&config_path);
     let summary = orchestrator.run_step(max_tasks)?;
     print_step_summary(&summary, json_out)
 }
 
 fn cmd_run(config: Option<&Path>, steps: usize, max_tasks: Option<usize>) -> Result<()> {
-    let cfg = load_config(config)?;
+    let (cfg, config_path) = load_config(config)?;
     let hw = detect_hardware();
     let ledger = GenerationLedger::open(&cfg.work_dir)?;
     let active_adapter = ledger.read_active()?.and_then(|a| a.adapter_path);
     let engine = build_inference_engine(&cfg, &hw, active_adapter)?;
     let verifier = build_verifier_pipeline(&cfg.verifiers);
-    let orchestrator = Orchestrator::new(&cfg, &hw, engine.as_ref(), &verifier)?;
+    let orchestrator =
+        Orchestrator::new(&cfg, &hw, engine.as_ref(), &verifier)?.with_config_path(&config_path);
     for _ in 0..steps {
         let summary = orchestrator.run_step(max_tasks)?;
         print_step_summary(&summary, false)?;
@@ -395,7 +408,7 @@ fn print_step_summary(summary: &StepSummary, json_out: bool) -> Result<()> {
 }
 
 fn cmd_ledger(config: Option<&Path>, json_out: bool) -> Result<()> {
-    let cfg = load_config(config)?;
+    let (cfg, _) = load_config(config)?;
     let ledger = GenerationLedger::open(&cfg.work_dir)?;
     let active = ledger.read_active()?;
     let entries = ledger.read_entries()?;
@@ -438,7 +451,7 @@ fn cmd_ledger(config: Option<&Path>, json_out: bool) -> Result<()> {
 }
 
 fn cmd_rollback(generation: u64, config: Option<&Path>, reason: &str) -> Result<()> {
-    let cfg = load_config(config)?;
+    let (cfg, _) = load_config(config)?;
     let ledger = GenerationLedger::open(&cfg.work_dir)?;
     let state = ledger.rollback(generation, reason)?;
     println!(
@@ -453,7 +466,7 @@ fn cmd_rollback(generation: u64, config: Option<&Path>, reason: &str) -> Result<
 }
 
 fn cmd_score(config: Option<&Path>) -> Result<()> {
-    let cfg = load_config(config)?;
+    let (cfg, _) = load_config(config)?;
     let mut raw = String::new();
     std::io::stdin()
         .read_to_string(&mut raw)
@@ -554,7 +567,8 @@ mod tests {
         )
         .is_err());
 
-        let cfg = load_config(Some(&cfg_path)).unwrap();
+        let (cfg, resolved_cfg_path) = load_config(Some(&cfg_path)).unwrap();
+        assert_eq!(resolved_cfg_path, cfg_path);
         assert_eq!(cfg.work_dir, dir.path().join(".hone"));
         assert_eq!(cfg.data.train_tasks, dir.path().join("tasks/train.jsonl"));
         assert_eq!(cfg.data.eval_tasks, dir.path().join("tasks/eval.jsonl"));
@@ -581,7 +595,7 @@ mod tests {
             false,
         )
         .unwrap();
-        let cfg = load_config(Some(&cfg_path)).unwrap();
+        let (cfg, _) = load_config(Some(&cfg_path)).unwrap();
 
         let req = ScoreRequest {
             items: vec![

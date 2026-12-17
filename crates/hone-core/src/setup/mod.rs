@@ -1,5 +1,7 @@
 pub mod runtime;
 
+use std::fs;
+use std::path::PathBuf;
 use std::process::Command;
 
 use anyhow::{bail, Context, Result};
@@ -21,6 +23,8 @@ pub struct SetupStep {
     pub args: Vec<String>,
     pub already_satisfied: bool,
     pub manual_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker_path: Option<PathBuf>,
 }
 
 /// Complete setup plan resolved from config and probed hardware.
@@ -92,6 +96,15 @@ pub fn execute_setup_plan(plan: &SetupPlan, dry_run: bool) -> Result<Vec<String>
                 format_command(&step.program, &step.args)
             );
         }
+        if let Some(marker) = &step.marker_path {
+            if let Some(parent) = marker.parent() {
+                fs::create_dir_all(parent).with_context(|| {
+                    format!("failed to create marker directory {}", parent.display())
+                })?;
+            }
+            fs::write(marker, b"installed\n")
+                .with_context(|| format!("failed to write install marker {}", marker.display()))?;
+        }
         logs.push(format!("[done] {}: {}", step.id, step.description));
     }
 
@@ -104,23 +117,27 @@ fn push_uv_venv_steps(
     id_prefix: &str,
     venv_name: &str,
     packages: &[&str],
-    satisfied: bool,
+    tool_ready: bool,
 ) {
+    let venv_ready = rt.venv_python(venv_name).is_file();
+    let install_ready = tool_ready && rt.is_venv_installed(venv_name);
     steps.push(SetupStep {
         id: format!("{id_prefix}-venv"),
         description: format!("Create uv virtual environment '{venv_name}'"),
         program: "uv".into(),
         args: rt.uv_create_venv_args(venv_name),
-        already_satisfied: satisfied,
+        already_satisfied: venv_ready,
         manual_note: None,
+        marker_path: None,
     });
     steps.push(SetupStep {
         id: format!("{id_prefix}-install"),
         description: format!("Install {} into '{venv_name}' venv", packages.join(", ")),
         program: "uv".into(),
         args: rt.uv_pip_install_args(venv_name, packages),
-        already_satisfied: satisfied,
+        already_satisfied: install_ready,
         manual_note: None,
+        marker_path: Some(rt.venv_marker(venv_name)),
     });
 }
 
@@ -143,6 +160,7 @@ fn push_cargo_install_step(
             .collect(),
         already_satisfied: satisfied,
         manual_note: None,
+        marker_path: None,
     });
 }
 
@@ -162,6 +180,7 @@ fn push_manual_bin_step(
         args: Vec::new(),
         already_satisfied: satisfied,
         manual_note: Some(manual_note),
+        marker_path: None,
     });
 }
 
@@ -256,16 +275,29 @@ fn push_inference_steps(
             );
         }
         InferenceBackendKind::ExllamaV3 => {
-            let ok = rt.venv_tool("exllamav3", "tabbyapi").is_file()
-                || find_on_path("tabbyapi").is_some();
-            push_uv_venv_steps(
-                steps,
-                rt,
-                "inference-exllamav3",
-                "exllamav3",
-                &["tabbyapi"],
-                ok,
+            let dest = rt.native_bin("tabbyapi");
+            let custom_ready = cfg
+                .inference
+                .managed
+                .binary
+                .as_ref()
+                .is_some_and(|p| p.is_file());
+            let venv_ready = rt.venv_tool("exllamav3", "tabbyapi").is_file();
+            let satisfied =
+                custom_ready || venv_ready || dest.is_file() || find_on_path("tabbyapi").is_some();
+            let note = format!(
+                "Install `theroyallab/tabbyAPI` with `exllamav3` (`git clone https://github.com/theroyallab/tabbyAPI && cd tabbyAPI && uv sync` plus `exllamav3`), then place an executable `tabbyapi` launcher at {} (or on PATH / `inference.managed.binary`)",
+                dest.display()
             );
+            steps.push(SetupStep {
+                id: "inference-exllamav3".into(),
+                description: "Install theroyallab/tabbyAPI + exllamav3".into(),
+                program: "tabbyapi".into(),
+                args: Vec::new(),
+                already_satisfied: satisfied,
+                manual_note: Some(note),
+                marker_path: None,
+            });
         }
         InferenceBackendKind::Basalt => {
             let dest = rt.native_bin("basalt");
@@ -309,6 +341,7 @@ fn push_inference_steps(
                 args: vec!["pull".into(), image],
                 already_satisfied: false,
                 manual_note: None,
+                marker_path: None,
             });
         }
         InferenceBackendKind::Mlx => {
@@ -329,6 +362,7 @@ fn push_inference_steps(
                 args: vec!["pull".into(), cfg.model.name.clone()],
                 already_satisfied: false,
                 manual_note,
+                marker_path: None,
             });
         }
         InferenceBackendKind::Mock
@@ -379,6 +413,7 @@ fn push_model_download_step(
         .collect(),
         already_satisfied: local_dir.exists(),
         manual_note: None,
+        marker_path: None,
     });
 }
 
@@ -469,7 +504,6 @@ mod tests {
                 DEFAULT_HALOGEN_IMAGE,
             ),
             (InferenceBackendKind::Mlx, "uv", "mlx-lm"),
-            (InferenceBackendKind::ExllamaV3, "uv", "tabbyapi"),
         ];
         for (backend, prog, arg) in cases {
             let mut cfg = test_cfg(dir.path());
@@ -484,6 +518,17 @@ mod tests {
                 .iter()
                 .any(|s| s.program == prog && s.args.iter().any(|a| a == arg)));
         }
+
+        let mut exl_cfg = test_cfg(dir.path());
+        exl_cfg.inference.backend = InferenceBackendKind::ExllamaV3;
+        let exl_plan = build_setup_plan(&exl_cfg, &hw);
+        assert_eq!(exl_plan.steps.len(), 1);
+        let exl_step = &exl_plan.steps[0];
+        assert_eq!(exl_step.id, "inference-exllamav3");
+        assert!(exl_step.program != "uv");
+        let note = exl_step.manual_note.as_deref().unwrap();
+        assert!(note.contains("theroyallab/tabbyAPI"));
+        assert!(note.contains("exllamav3"));
     }
 
     #[test]
@@ -491,6 +536,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let work_dir = dir.path().join(".hone");
         let rt = RuntimeManager::new(&work_dir);
+        touch(&rt.venv_python("soup"));
         touch(&rt.venv_tool("soup", "soup"));
         touch(&rt.native_bin("llama-server"));
 
@@ -499,6 +545,13 @@ mod tests {
         cfg.training.backend = TrainerBackend::Soup;
         cfg.model.name = "org/model".into();
 
+        // Without the `.installed` marker, an interrupted uv install is not marked satisfied.
+        let partial_plan = build_setup_plan(&cfg, &test_hw());
+        assert_eq!(partial_plan.steps.len(), 4);
+        assert!(partial_plan.steps[0].already_satisfied);
+        assert!(!partial_plan.steps[1].already_satisfied);
+
+        touch(&rt.venv_marker("soup"));
         let plan = build_setup_plan(&cfg, &test_hw());
         assert_eq!(plan.steps.len(), 4);
         assert!(plan.steps[0].already_satisfied && plan.steps[1].already_satisfied);
@@ -511,5 +564,33 @@ mod tests {
         assert!(
             logs[2].starts_with("[ok] ") && logs[3].starts_with("[dry-run] model-download: uvx ")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_setup_plan_writes_marker_only_after_success() {
+        let dir = tempdir().unwrap();
+        let marker = dir.path().join("venvs/demo/.installed");
+        let plan = SetupPlan {
+            resolved_inference: InferenceBackendKind::Mock,
+            resolved_trainer: TrainerBackend::Mock,
+            steps: vec![SetupStep {
+                id: "demo-install".into(),
+                description: "Run harmless true command".into(),
+                program: "true".into(),
+                args: Vec::new(),
+                already_satisfied: false,
+                manual_note: None,
+                marker_path: Some(marker.clone()),
+            }],
+        };
+
+        execute_setup_plan(&plan, true).unwrap();
+        assert!(!marker.exists());
+
+        let logs = execute_setup_plan(&plan, false).unwrap();
+        assert_eq!(logs.len(), 1);
+        assert!(logs[0].starts_with("[done] demo-install:"));
+        assert!(marker.is_file());
     }
 }

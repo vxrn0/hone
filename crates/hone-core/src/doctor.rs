@@ -306,13 +306,10 @@ fn check_trainer_compat(
                     format!("unsloth supports rft, dpo, or grpo (got {algorithm:?})"),
                     None,
                 )
-            } else if algorithm == TrainerAlgorithm::Grpo
-                && std::env::var("HONE_SCORE_CMD").is_err()
-            {
-                DoctorCheck::warn(
+            } else if algorithm == TrainerAlgorithm::Grpo {
+                DoctorCheck::ok(
                     NAME,
-                    "unsloth GRPO requires HONE_SCORE_CMD='hone __score'",
-                    Some("export HONE_SCORE_CMD='hone __score' before launching training"),
+                    "unsloth GRPO is compatible (hone __score hook auto-configured)",
                 )
             } else {
                 DoctorCheck::ok(NAME, "unsloth trainer is compatible")

@@ -231,12 +231,61 @@ pub fn build_train_job(
     }
 }
 
+pub fn format_score_command(exe_path: &Path, config_path: &Path) -> String {
+    format!(
+        "{} __score --config {}",
+        shell_quote_path(exe_path),
+        shell_quote_path(config_path)
+    )
+}
+
+/// Populates `HONE_SCORE_CMD` in `job.extra_env` when not already set in the environment or job.
+pub fn inject_default_score_cmd(job: &mut hone_trainer::TrainJob, config_path: &Path) {
+    if job
+        .extra_env
+        .get("HONE_SCORE_CMD")
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return;
+    }
+    if std::env::var("HONE_SCORE_CMD").is_ok_and(|v| !v.trim().is_empty()) {
+        return;
+    }
+
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("hone"));
+    let resolved_config = if config_path.is_absolute() {
+        config_path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(config_path)
+    } else {
+        config_path.to_path_buf()
+    };
+    job.extra_env.insert(
+        "HONE_SCORE_CMD".to_string(),
+        format_score_command(&exe, &resolved_config),
+    );
+}
+
+fn shell_quote_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let is_safe = !raw.is_empty()
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '\\' | '.' | '_' | '-' | ':'));
+    if is_safe {
+        raw.into_owned()
+    } else {
+        format!("'{}'", raw.replace('\'', "'\\''"))
+    }
+}
+
 pub struct Orchestrator<'a> {
     cfg: &'a HoneConfig,
     hw: &'a HardwareProfile,
     engine: &'a dyn InferenceEngine,
     verifier: &'a dyn VerifierPipeline,
     ledger: GenerationLedger,
+    config_path: Option<PathBuf>,
 }
 
 impl<'a> Orchestrator<'a> {
@@ -254,7 +303,14 @@ impl<'a> Orchestrator<'a> {
             engine,
             verifier,
             ledger,
+            config_path: None,
         })
+    }
+
+    /// Associates a resolved config file path so training jobs inherit `HONE_SCORE_CMD`.
+    pub fn with_config_path(mut self, config_path: impl Into<PathBuf>) -> Self {
+        self.config_path = Some(config_path.into());
+        self
     }
 
     /// Loads the active generation's eval reports if present, otherwise evaluates and records Gen 0.
@@ -326,7 +382,7 @@ impl<'a> Orchestrator<'a> {
             DEFAULT_REPLAY_MAX_ENTRIES,
         )?;
 
-        let job = build_train_job(
+        let mut job = build_train_job(
             self.cfg,
             self.hw,
             self.engine.lora_capability(),
@@ -335,6 +391,9 @@ impl<'a> Orchestrator<'a> {
             &metrics_path,
             prev_adapter.clone(),
         );
+        if let Some(config_path) = &self.config_path {
+            inject_default_score_cmd(&mut job, config_path);
+        }
 
         self.engine.prepare_for_training()?;
         let train_metrics = match hone_trainer::run_training_job(&job) {
@@ -737,5 +796,44 @@ mod tests {
         );
         assert_eq!(lorasmith_job.python_bin, None);
         assert_eq!(lorasmith_job.tool_bin, Some(lorasmith_bin));
+    }
+
+    #[test]
+    fn inject_default_score_cmd_sets_hook_and_preserves_explicit_override() {
+        let hw = test_hw();
+        let cfg = HoneConfig::default();
+        let mut job = build_train_job(
+            &cfg,
+            &hw,
+            LoraCapability::RestartWithAdapterDir,
+            Path::new("batch.json"),
+            Path::new("adapter"),
+            Path::new("metrics.json"),
+            None,
+        );
+
+        let spaced = Path::new("/tmp/my proj/hone.yaml");
+        let cmd = format_score_command(Path::new("/usr/local/bin/hone"), spaced);
+        assert_eq!(
+            cmd,
+            "/usr/local/bin/hone __score --config '/tmp/my proj/hone.yaml'"
+        );
+
+        inject_default_score_cmd(&mut job, Path::new("/tmp/demo/hone.yaml"));
+        if !std::env::var("HONE_SCORE_CMD").is_ok_and(|v| !v.trim().is_empty()) {
+            let injected = job
+                .extra_env
+                .get("HONE_SCORE_CMD")
+                .expect("expected auto-injected HONE_SCORE_CMD");
+            assert!(injected.contains("__score --config /tmp/demo/hone.yaml"));
+        }
+
+        job.extra_env
+            .insert("HONE_SCORE_CMD".to_string(), "custom-scorer".to_string());
+        inject_default_score_cmd(&mut job, Path::new("/tmp/other/hone.yaml"));
+        assert_eq!(
+            job.extra_env.get("HONE_SCORE_CMD").map(String::as_str),
+            Some("custom-scorer")
+        );
     }
 }
