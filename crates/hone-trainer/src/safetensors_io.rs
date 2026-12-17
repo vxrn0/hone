@@ -515,7 +515,10 @@ mod tests {
         assert_eq!(bf16_bits_to_f32(0x8000).to_bits(), (-0.0f32).to_bits());
         assert_eq!(bf16_bits_to_f32(0x3F80), 1.0f32);
         assert_eq!(bf16_bits_to_f32(0xC020), -2.5f32);
-        assert_eq!(bf16_bits_to_f32(0x0001), 2.0f32.powi(-133));
+        assert_eq!(
+            bf16_bits_to_f32(0x0001),
+            2.0f32.powi(-126) * 2.0f32.powi(-7)
+        );
         assert_eq!(bf16_bits_to_f32(0x7F80), f32::INFINITY);
     }
 
