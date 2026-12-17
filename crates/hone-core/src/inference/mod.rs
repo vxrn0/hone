@@ -11,10 +11,12 @@ use crate::types::{
 pub mod managed;
 pub mod mock;
 pub mod openai_compat;
+pub mod profiles_gguf;
 
 pub use managed::{resolve_gguf_lora, ManagedServerEngine, ServerLaunchSpec, ServerProfile};
 pub use mock::MockInferenceEngine;
 pub use openai_compat::OpenAiCompatEngine;
+pub use profiles_gguf::{AvalonProfile, LlamaCppProfile, StrataProfile};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
