@@ -7,8 +7,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub mod inference;
+pub mod sections;
 
 pub use inference::{DecodingParams, InferenceBackendKind, InferenceConfig, ManagedServerConfig};
+pub use sections::*;
 
 pub const DEFAULT_CONFIG_CANDIDATES: &[&str] = &["hone.yaml", "hone.yml", "hone.toml", "hone.json"];
 
@@ -145,6 +147,14 @@ pub struct HoneConfig {
     pub data: DataConfig,
     #[serde(default)]
     pub inference: InferenceConfig,
+    #[serde(default)]
+    pub training: TrainingConfig,
+    #[serde(default)]
+    pub gate: GateConfig,
+    #[serde(default)]
+    pub hardware: HardwareConfig,
+    #[serde(default)]
+    pub verifiers: VerifiersConfig,
 }
 
 impl Default for HoneConfig {
@@ -155,6 +165,10 @@ impl Default for HoneConfig {
             model: ModelConfig::default(),
             data: DataConfig::default(),
             inference: InferenceConfig::default(),
+            training: TrainingConfig::default(),
+            gate: GateConfig::default(),
+            hardware: HardwareConfig::default(),
+            verifiers: VerifiersConfig::default(),
         }
     }
 }
@@ -209,6 +223,10 @@ impl HoneConfig {
             bail!("config.data.replay_ratio must be in [0.0, 1.0]");
         }
         self.inference.validate()?;
+        self.training.validate()?;
+        self.gate.validate()?;
+        self.hardware.validate()?;
+        self.verifiers.validate()?;
         Ok(())
     }
 
