@@ -1,10 +1,13 @@
 #![forbid(unsafe_code)]
 
+pub mod external;
 pub mod lorasmith;
 pub mod mlx_lm_lora;
 pub mod mock;
+pub mod oumi;
 pub mod soup;
 pub mod unsloth;
+pub mod verl;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -244,10 +247,12 @@ pub fn run_training_job(job: &TrainJob) -> Result<TrainMetrics> {
         TrainerBackend::Unsloth => unsloth::run(job),
         TrainerBackend::Lorasmith => lorasmith::run(job),
         TrainerBackend::MlxLmLora => mlx_lm_lora::run(job),
+        TrainerBackend::Oumi => oumi::run(job),
+        TrainerBackend::Verl => verl::run(job),
+        TrainerBackend::External => external::run(job),
         TrainerBackend::Auto => {
             bail!("TrainerBackend::Auto must be resolved to a concrete backend before execution")
         }
-        other => bail!("trainer backend '{other:?}' is not yet configured"),
     }
 }
 
