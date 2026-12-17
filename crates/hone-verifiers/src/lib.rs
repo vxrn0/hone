@@ -46,7 +46,7 @@ impl VerifierPipeline for CompositeVerifier {
         };
         let total_penalty: f64 = outcomes.iter().map(|o| o.penalty).sum();
         let overall_reward = (base + total_penalty).clamp(-1.0, 1.0);
-        let hard_pass = outcomes.iter().all(|o| o.passed);
+        let hard_pass = !outcomes.is_empty() && outcomes.iter().all(|o| o.passed);
 
         let mut sub_metrics = BTreeMap::new();
         for o in &outcomes {
@@ -182,7 +182,7 @@ mod tests {
         cfg.loop_budget.enabled = false;
         let report = build_verifier_pipeline(&cfg).verify(&task, &rollout);
         assert!(report.outcomes.is_empty());
-        assert!(report.hard_pass);
+        assert!(!report.hard_pass);
         assert!((report.overall_reward - 0.0).abs() < 1e-9);
     }
 }

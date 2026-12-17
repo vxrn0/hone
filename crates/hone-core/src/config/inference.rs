@@ -113,15 +113,15 @@ impl InferenceConfig {
                 request_logprobs: false,
             }
         } else {
-            // Halogen does not expose logprobs when sampling with temperature > 0.
-            let halogen_sampling =
-                self.backend == InferenceBackendKind::Halogen && self.temperature > 0.0;
+            // Halogen does not support token logprobs requests reliably.
+            let allow_logprobs =
+                self.request_logprobs && self.backend != InferenceBackendKind::Halogen;
             DecodingParams {
                 temperature: self.temperature,
                 top_p: self.top_p,
                 max_tokens: self.max_tokens,
                 samples: self.samples_per_task,
-                request_logprobs: self.request_logprobs && !halogen_sampling,
+                request_logprobs: allow_logprobs,
             }
         }
     }
@@ -197,7 +197,7 @@ mod tests {
     }
 
     #[test]
-    fn halogen_disables_logprobs_on_sampling() {
+    fn halogen_always_disables_logprobs() {
         let mut cfg = InferenceConfig {
             backend: InferenceBackendKind::Halogen,
             ..Default::default()
@@ -205,7 +205,8 @@ mod tests {
         assert!(!cfg.decoding_for(false).request_logprobs);
 
         cfg.temperature = 0.0;
-        assert!(cfg.decoding_for(false).request_logprobs);
+        assert!(!cfg.decoding_for(false).request_logprobs);
+        assert!(!cfg.decoding_for(true).request_logprobs);
     }
 
     #[test]

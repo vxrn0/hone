@@ -79,7 +79,7 @@ impl RetentionGate {
             let candidate_val = candidate.sub_metrics.get(key).copied().unwrap_or(0.0);
             let delta = candidate_val - baseline_val;
             sub_metric_deltas.insert(key.clone(), delta);
-            if delta < -cfg.max_sub_metric_drop - FLOAT_TOL {
+            if is_gated_score_metric(key) && delta < -cfg.max_sub_metric_drop - FLOAT_TOL {
                 reasons.push(format!(
                     "sub-metric '{key}' delta {delta:.6} exceeds max_sub_metric_drop {:.6}",
                     cfg.max_sub_metric_drop
@@ -178,6 +178,10 @@ impl RetentionGate {
     }
 }
 
+fn is_gated_score_metric(key: &str) -> bool {
+    key.ends_with(".score") || key.ends_with(".matched") || key.starts_with("domain.")
+}
+
 fn group_reports_by_task(reports: &[VerificationReport]) -> BTreeMap<String, (f64, bool)> {
     let mut acc: BTreeMap<String, (f64, usize, bool)> = BTreeMap::new();
     for report in reports {
@@ -247,18 +251,54 @@ mod tests {
             total: 4,
             mean_reward: 0.80,
             hard_pass_rate: 0.80,
-            sub_metrics: BTreeMap::from([("format".into(), 0.90), ("reasoning".into(), 0.70)]),
+            sub_metrics: BTreeMap::from([
+                ("strict_if.score".into(), 0.90),
+                ("domain.reasoning".into(), 0.70),
+                ("code_sandbox.timed_out".into(), 0.50),
+                ("code_sandbox.tests_total".into(), 10.0),
+            ]),
         };
         let cand = AggregatedMetrics {
             total: 4,
             mean_reward: 0.81,
             hard_pass_rate: 0.75,
-            sub_metrics: BTreeMap::from([("reasoning".into(), 0.72)]),
+            sub_metrics: BTreeMap::from([
+                ("domain.reasoning".into(), 0.72),
+                ("code_sandbox.timed_out".into(), 0.0),
+                ("code_sandbox.tests_total".into(), 8.0),
+            ]),
         };
         let decision = RetentionGate::evaluate(&cfg, &base, &cand);
         assert!(!decision.accepted);
         assert_eq!(decision.reasons.len(), 2);
-        assert!((decision.sub_metric_deltas["format"] - (-0.90)).abs() < 1e-9);
+        assert!((decision.sub_metric_deltas["strict_if.score"] - (-0.90)).abs() < 1e-9);
+
+        // Inverted metrics (e.g. timed_out) and raw counters dropping must NOT trigger rejection.
+        let base_ok = AggregatedMetrics {
+            total: 4,
+            mean_reward: 0.80,
+            hard_pass_rate: 0.80,
+            sub_metrics: BTreeMap::from([
+                ("strict_if.score".into(), 0.90),
+                ("code_sandbox.timed_out".into(), 0.50),
+                ("code_sandbox.tests_passed".into(), 8.0),
+                ("code_sandbox.tests_total".into(), 10.0),
+            ]),
+        };
+        let cand_ok = AggregatedMetrics {
+            total: 4,
+            mean_reward: 0.85,
+            hard_pass_rate: 0.85,
+            sub_metrics: BTreeMap::from([
+                ("strict_if.score".into(), 0.92),
+                ("code_sandbox.timed_out".into(), 0.0),
+                ("code_sandbox.tests_passed".into(), 6.0),
+                ("code_sandbox.tests_total".into(), 6.0),
+            ]),
+        };
+        let ok_decision = RetentionGate::evaluate(&cfg, &base_ok, &cand_ok);
+        assert!(ok_decision.accepted);
+        assert!(ok_decision.reasons.is_empty());
     }
 
     #[test]
