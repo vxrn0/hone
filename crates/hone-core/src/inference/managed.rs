@@ -12,6 +12,7 @@ use crate::config::HoneConfig;
 use crate::inference::{
     GenerateRequest, GenerateResponse, InferenceEngine, LoraCapability, OpenAiCompatEngine,
 };
+use crate::setup::RuntimeManager;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
 const LOG_TAIL_LINES: usize = 20;
@@ -185,9 +186,16 @@ impl ManagedServerEngine {
             return Ok(());
         }
 
-        let spec = self
+        let mut spec = self
             .profile
             .build_launch(&self.cfg, active_adapter.as_deref())?;
+        if self.cfg.inference.managed.binary.is_none() {
+            if let Some(resolved) = RuntimeManager::new(&self.cfg.work_dir)
+                .resolve_engine_bin(self.profile.engine_name(), &spec.program)
+            {
+                spec.program = resolved;
+            }
+        }
         let child = self.spawn_with_logs(&spec)?;
         {
             let mut state = self.lock_state();

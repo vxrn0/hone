@@ -18,6 +18,7 @@ use crate::gate::{GateDecision, RetentionGate};
 use crate::hardware::HardwareProfile;
 use crate::inference::{GenerateRequest, InferenceEngine, LoraCapability};
 use crate::ledger::{GenerationLedger, GenerationStatus, LedgerEntry};
+use crate::setup::RuntimeManager;
 use crate::types::{
     aggregate_reports, load_tasks_jsonl, AggregatedMetrics, Rollout, Task, VerificationReport,
     VerifierPipeline,
@@ -145,15 +146,8 @@ pub fn collect_train_groups(
     })
 }
 
-fn map_trainer_backend(
-    backend: TrainerBackend,
-    hw: &HardwareProfile,
-) -> hone_trainer::TrainerBackend {
-    let resolved = match backend {
-        TrainerBackend::Auto => hw.recommend_trainer_backend(),
-        explicit => explicit,
-    };
-    match resolved {
+fn map_trainer_backend(backend: TrainerBackend) -> hone_trainer::TrainerBackend {
+    match backend {
         TrainerBackend::Auto => hone_trainer::TrainerBackend::Auto,
         TrainerBackend::Soup => hone_trainer::TrainerBackend::Soup,
         TrainerBackend::Unsloth => hone_trainer::TrainerBackend::Unsloth,
@@ -201,8 +195,15 @@ pub fn build_train_job(
     )
     .then(|| output_adapter_dir.join("adapter.gguf"));
 
+    let resolved_backend = match cfg.training.backend {
+        TrainerBackend::Auto => hw.recommend_trainer_backend(),
+        explicit => explicit,
+    };
+    let (python_bin, tool_bin) =
+        RuntimeManager::new(&cfg.work_dir).resolve_trainer_bins(resolved_backend);
+
     hone_trainer::TrainJob {
-        backend: map_trainer_backend(cfg.training.backend, hw),
+        backend: map_trainer_backend(resolved_backend),
         algorithm: map_train_algorithm(cfg.training.algorithm),
         model_name: cfg.model.name.clone(),
         checkpoint_path: cfg.model.training_checkpoint_path().map(Path::to_path_buf),
@@ -223,8 +224,8 @@ pub fn build_train_job(
         max_seq_len: cfg.training.max_seq_len,
         kl_beta: cfg.training.kl_beta,
         stream_layers: cfg.training.stream_layers,
-        python_bin: None,
-        tool_bin: None,
+        python_bin,
+        tool_bin,
         external_cmd: cfg.training.external_cmd.clone(),
         extra_env: Default::default(),
     }
@@ -692,5 +693,49 @@ mod tests {
             job.checkpoint_path,
             Some(PathBuf::from("models/hf-checkpoint"))
         );
+    }
+
+    #[test]
+    fn build_train_job_resolves_isolated_runtime_binaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let hone_dir = dir.path().join(".hone");
+        let rt = RuntimeManager::new(&hone_dir);
+        let soup_bin = rt.venv_tool("soup", "soup");
+        let lorasmith_bin = rt.native_bin("lorasmith");
+        fs::create_dir_all(soup_bin.parent().unwrap()).unwrap();
+        fs::create_dir_all(lorasmith_bin.parent().unwrap()).unwrap();
+        fs::write(&soup_bin, b"soup").unwrap();
+        fs::write(&lorasmith_bin, b"lorasmith").unwrap();
+
+        let hw = test_hw();
+        let mut cfg = HoneConfig {
+            work_dir: hone_dir,
+            ..Default::default()
+        };
+        cfg.training.backend = TrainerBackend::Soup;
+        let soup_job = build_train_job(
+            &cfg,
+            &hw,
+            LoraCapability::RestartWithAdapterDir,
+            Path::new("batch.json"),
+            Path::new("adapter"),
+            Path::new("metrics.json"),
+            None,
+        );
+        assert_eq!(soup_job.python_bin, None);
+        assert_eq!(soup_job.tool_bin, Some(soup_bin));
+
+        cfg.training.backend = TrainerBackend::Lorasmith;
+        let lorasmith_job = build_train_job(
+            &cfg,
+            &hw,
+            LoraCapability::RestartWithAdapterDir,
+            Path::new("batch.json"),
+            Path::new("adapter"),
+            Path::new("metrics.json"),
+            None,
+        );
+        assert_eq!(lorasmith_job.python_bin, None);
+        assert_eq!(lorasmith_job.tool_bin, Some(lorasmith_bin));
     }
 }
