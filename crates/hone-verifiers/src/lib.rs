@@ -3,10 +3,12 @@ use std::collections::BTreeMap;
 use hone_core::config::VerifiersConfig;
 use hone_core::types::{Rollout, Task, VerificationReport, VerifierOutcome, VerifierPipeline};
 
+pub mod answer_match;
 pub mod code_sandbox;
 pub mod loop_budget;
 pub mod strict_if;
 
+pub use answer_match::AnswerMatchVerifier;
 pub use code_sandbox::CodeSandboxVerifier;
 pub use loop_budget::LoopBudgetVerifier;
 pub use strict_if::StrictIfVerifier;
@@ -75,6 +77,9 @@ pub fn build_verifier_pipeline(cfg: &VerifiersConfig) -> CompositeVerifier {
     }
     if cfg.code_sandbox.enabled {
         verifiers.push(Box::new(CodeSandboxVerifier::new(cfg.code_sandbox.clone())));
+    }
+    if cfg.answer_match.enabled {
+        verifiers.push(Box::new(AnswerMatchVerifier::new(cfg.answer_match.clone())));
     }
     CompositeVerifier::new(verifiers)
 }
