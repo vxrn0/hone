@@ -12,7 +12,7 @@ use crate::inference::{
     OpenAiCompatEngine, ServerLaunchSpec, ServerProfile,
 };
 
-const DEFAULT_HALOGEN_IMAGE: &str = "ghcr.io/halogen-ai/halogen-flash-server:latest";
+const DEFAULT_HALOGEN_IMAGE: &str = "ghcr.io/peonist-ai/halogen-flash-server:latest";
 const DEFAULT_INFERENCE_BASE_URL: &str = "http://127.0.0.1:8080/v1";
 const DEFAULT_OLLAMA_BASE_URL: &str = "http://127.0.0.1:11434/v1";
 
@@ -104,6 +104,10 @@ impl ServerProfile for HalogenProfile {
         LoraCapability::RestartWithAdapterDir
     }
 
+    fn supports_logprobs(&self) -> bool {
+        false
+    }
+
     fn build_launch(
         &self,
         cfg: &HoneConfig,
@@ -133,7 +137,7 @@ impl ServerProfile for HalogenProfile {
             "--device=/dev/kfd".to_string(),
             "--device=/dev/dri".to_string(),
             "-p".to_string(),
-            format!("{}:{}:8080", managed.host, managed.port),
+            format!("{}:{}:8731", managed.host, managed.port),
             "-v".to_string(),
             format!("{model_mount}:/models:ro"),
         ];
@@ -387,6 +391,12 @@ mod tests {
 
     #[test]
     fn halogen_builds_container_args_with_rocm_devices_and_adapters() {
+        assert!(!HalogenProfile.supports_logprobs());
+        assert_eq!(
+            DEFAULT_HALOGEN_IMAGE,
+            "ghcr.io/peonist-ai/halogen-flash-server:latest"
+        );
+
         let mut cfg = HoneConfig::default();
         cfg.model.checkpoint_path = Some(PathBuf::from("models/model.hgn"));
         cfg.inference.managed.port = 9000;
@@ -404,7 +414,7 @@ mod tests {
                 "--device=/dev/kfd",
                 "--device=/dev/dri",
                 "-p",
-                "127.0.0.1:9000:8080",
+                "127.0.0.1:9000:8731",
                 "-v",
                 "models:/models:ro",
                 DEFAULT_HALOGEN_IMAGE,

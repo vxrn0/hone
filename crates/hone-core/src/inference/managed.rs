@@ -60,8 +60,13 @@ pub trait ServerProfile: Send + Sync {
         }
     }
 
+    fn supports_logprobs(&self) -> bool {
+        true
+    }
+
     fn hot_swap_lora(
         &self,
+        _cfg: &HoneConfig,
         _base_url: &str,
         _api_key: Option<&str>,
         _adapter: Option<&Path>,
@@ -336,6 +341,11 @@ impl InferenceEngine for ManagedServerEngine {
 
     fn generate(&self, req: &GenerateRequest) -> Result<GenerateResponse> {
         self.ensure_running()?;
+        if !self.profile.supports_logprobs() && req.decoding.request_logprobs {
+            let mut adjusted = req.clone();
+            adjusted.decoding.request_logprobs = false;
+            return self.client.generate(&adjusted);
+        }
         self.client.generate(req)
     }
 
@@ -354,6 +364,7 @@ impl InferenceEngine for ManagedServerEngine {
         {
             let api_key = resolve_api_key(self.cfg.inference.api_key_env.as_deref());
             if self.profile.hot_swap_lora(
+                &self.cfg,
                 self.client.base_url(),
                 api_key.as_deref(),
                 resolved.as_deref(),
@@ -510,6 +521,7 @@ mod tests {
 
             fn hot_swap_lora(
                 &self,
+                _cfg: &HoneConfig,
                 _base_url: &str,
                 _api_key: Option<&str>,
                 _adapter: Option<&Path>,
@@ -559,5 +571,126 @@ mod tests {
         assert_eq!(launch_calls.load(Ordering::SeqCst), 0);
         assert_eq!(swap_calls.load(Ordering::SeqCst), 1);
         assert_eq!(engine.active_adapter().as_deref(), Some(adapter_dir.path()));
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 1024];
+        let mut header_end = None;
+        while header_end.is_none() {
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            header_end = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+        }
+        if let Some(end) = header_end {
+            let headers = String::from_utf8_lossy(&raw[..end]);
+            let content_len = headers
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while raw.len() < end + content_len {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+        }
+        String::from_utf8_lossy(&raw).into_owned()
+    }
+
+    #[test]
+    fn generate_strips_logprobs_when_profile_disables_logprobs() {
+        struct NoLogprobsProfile;
+        impl ServerProfile for NoLogprobsProfile {
+            fn engine_name(&self) -> &'static str {
+                "no_logprobs_test"
+            }
+
+            fn lora_capability(&self) -> LoraCapability {
+                LoraCapability::None
+            }
+
+            fn supports_logprobs(&self) -> bool {
+                false
+            }
+
+            fn build_launch(
+                &self,
+                _cfg: &HoneConfig,
+                _active_adapter: Option<&Path>,
+            ) -> Result<ServerLaunchSpec> {
+                bail!("build_launch should not be called when server is already healthy");
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let mut requests = Vec::new();
+            for body in [
+                r#"{"data":[]}"#,
+                r#"{"choices":[{"message":{"content":"ok"}}]}"#,
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                requests.push(read_http_request(&mut stream));
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+            requests
+        });
+
+        let work = tempdir().unwrap();
+        let mut cfg = HoneConfig {
+            work_dir: work.path().to_path_buf(),
+            ..Default::default()
+        };
+        cfg.inference.managed.port = port;
+
+        let engine = ManagedServerEngine::new(Box::new(NoLogprobsProfile), cfg, None).unwrap();
+        let req = GenerateRequest::from_task(
+            &crate::types::Task {
+                id: "t1".to_string(),
+                domain: Default::default(),
+                prompt: "hi".to_string(),
+                system_prompt: None,
+                messages: Vec::new(),
+                constraints: Default::default(),
+                sandbox: None,
+                metadata: serde_json::Value::Null,
+            },
+            &Default::default(),
+            0,
+            false,
+        );
+        assert!(req.decoding.request_logprobs);
+
+        let resp = engine.generate(&req).unwrap();
+        assert_eq!(resp.raw_output, "ok");
+
+        let captured = server.join().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert!(captured[0].starts_with("GET /v1/models HTTP/1.1"));
+        assert!(captured[1].starts_with("POST /v1/chat/completions HTTP/1.1"));
+
+        let (_, body) = captured[1].split_once("\r\n\r\n").unwrap();
+        let payload: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert!(
+            payload.get("logprobs").is_none(),
+            "unexpected logprobs in payload: {payload}"
+        );
     }
 }

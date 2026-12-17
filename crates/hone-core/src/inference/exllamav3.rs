@@ -12,6 +12,22 @@ const HOT_SWAP_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct ExllamaV3Profile;
 
+pub fn relative_adapter_name(work_dir: &Path, adapter: &Path) -> String {
+    if let Ok(rel) = adapter.strip_prefix(work_dir) {
+        let s = rel.to_string_lossy().replace('\\', "/");
+        let trimmed = s.trim_start_matches('/');
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    adapter
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("adapter")
+        .to_string()
+}
+
 pub fn build_tabby_config(
     cfg: &HoneConfig,
     active_adapter: Option<&Path>,
@@ -51,25 +67,17 @@ pub fn build_tabby_config(
         },
     });
 
+    let lora_dir = cfg.work_dir.to_string_lossy().into_owned();
+    let mut lora = serde_json::json!({
+        "lora_dir": lora_dir,
+    });
     if let Some(adapter) = active_adapter {
-        let lora_dir = adapter
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(adapter)
-            .to_string_lossy()
-            .into_owned();
-        let lora_name = adapter
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("adapter");
-        config["lora"] = serde_json::json!({
-            "lora_dir": lora_dir,
-            "loras": [{
-                "name": lora_name,
-                "scaling": managed.lora_scale,
-            }],
-        });
+        lora["loras"] = serde_json::json!([{
+            "name": relative_adapter_name(&cfg.work_dir, adapter),
+            "scaling": managed.lora_scale,
+        }]);
     }
+    config["lora"] = lora;
 
     Ok(config)
 }
@@ -138,6 +146,7 @@ impl ServerProfile for ExllamaV3Profile {
 
     fn hot_swap_lora(
         &self,
+        cfg: &HoneConfig,
         base_url: &str,
         api_key: Option<&str>,
         adapter: Option<&Path>,
@@ -160,13 +169,10 @@ impl ServerProfile for ExllamaV3Profile {
         }
 
         if let Some(dir) = adapter {
-            let lora_name = dir
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("adapter");
+            let lora_name = relative_adapter_name(&cfg.work_dir, dir);
             let load_url = format!("{base}/lora/load");
             let payload = serde_json::json!({
-                "loras": [{ "name": lora_name, "scaling": 1.0 }]
+                "loras": [{ "name": lora_name, "scaling": cfg.inference.managed.lora_scale }]
             });
             let mut load_resp = apply_auth(agent.post(&load_url), api_key)
                 .send_json(&payload)
@@ -263,15 +269,21 @@ mod tests {
         cfg.inference.managed.lora_scale = 0.5;
         cfg.inference.managed.extra_args = vec!["--verbose".to_string()];
 
+        let work_dir_str = work.path().to_string_lossy().into_owned();
         let base_cfg = build_tabby_config(&cfg, None).unwrap();
         assert_eq!(base_cfg["network"]["port"], 9191);
         assert_eq!(base_cfg["model"]["model_dir"], "models");
         assert_eq!(base_cfg["model"]["model_name"], "qwen-exl3");
         assert_eq!(base_cfg["model"]["max_seq_len"], 4096);
-        assert!(base_cfg.get("lora").is_none());
+        assert_eq!(base_cfg["lora"]["lora_dir"], work_dir_str);
+        assert!(base_cfg["lora"].get("loras").is_none());
 
-        let adapter = Path::new("adapters/iter_3");
-        let spec = ExllamaV3Profile.build_launch(&cfg, Some(adapter)).unwrap();
+        let adapter = work
+            .path()
+            .join("generations")
+            .join("gen_0001")
+            .join("adapter");
+        let spec = ExllamaV3Profile.build_launch(&cfg, Some(&adapter)).unwrap();
         assert_eq!(spec.program, PathBuf::from("tabbyapi"));
         let cfg_path = work.path().join("tabby_config.yml");
         assert_eq!(
@@ -284,20 +296,35 @@ mod tests {
         );
         let parsed: serde_yaml::Value =
             serde_yaml::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
-        assert_eq!(parsed["lora"]["lora_dir"], "adapters");
-        assert_eq!(parsed["lora"]["loras"][0]["name"], "iter_3");
+        assert_eq!(parsed["lora"]["lora_dir"], work_dir_str);
+        assert_eq!(
+            parsed["lora"]["loras"][0]["name"],
+            "generations/gen_0001/adapter"
+        );
         assert_eq!(parsed["lora"]["loras"][0]["scaling"], 0.5);
+        assert_eq!(
+            relative_adapter_name(work.path(), Path::new("/outside/path/iter_9")),
+            "iter_9"
+        );
     }
 
     #[test]
     fn hot_swap_lora_sends_unload_and_optional_load() {
+        let work = tempdir().unwrap();
+        let mut cfg = HoneConfig {
+            work_dir: work.path().to_path_buf(),
+            ..Default::default()
+        };
+        cfg.inference.managed.lora_scale = 0.75;
+        let adapter = work
+            .path()
+            .join("generations")
+            .join("gen_0001")
+            .join("adapter");
+
         let (base_url, handle) = spawn_capture_server(vec![404, 200]);
         let swapped = ExllamaV3Profile
-            .hot_swap_lora(
-                &base_url,
-                Some("secret-key"),
-                Some(Path::new("adapters/iter_5")),
-            )
+            .hot_swap_lora(&cfg, &base_url, Some("secret-key"), Some(&adapter))
             .unwrap();
         assert!(swapped);
         let requests = handle.join().unwrap();
@@ -308,13 +335,19 @@ mod tests {
             requests[0].contains("X-Admin-Key: secret-key")
                 || requests[0].contains("x-admin-key: secret-key")
         );
-        assert!(!requests[0].contains("iter_5"));
+        assert!(!requests[0].contains("generations/gen_0001/adapter"));
         assert!(requests[1].starts_with("POST /v1/lora/load HTTP/1.1"));
-        assert!(requests[1].contains("iter_5"));
+        let (_, load_body) = requests[1].split_once("\r\n\r\n").unwrap();
+        let load_json: serde_json::Value = serde_json::from_str(load_body).unwrap();
+        assert_eq!(
+            load_json["loras"][0]["name"],
+            "generations/gen_0001/adapter"
+        );
+        assert_eq!(load_json["loras"][0]["scaling"], 0.75);
 
         let (base_url_none, handle_none) = spawn_capture_server(vec![200]);
         let unloaded = ExllamaV3Profile
-            .hot_swap_lora(&base_url_none, None, None)
+            .hot_swap_lora(&cfg, &base_url_none, None, None)
             .unwrap();
         assert!(unloaded);
         let none_requests = handle_none.join().unwrap();

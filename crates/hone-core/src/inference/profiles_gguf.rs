@@ -117,15 +117,34 @@ impl ServerProfile for StrataProfile {
         cfg: &HoneConfig,
         active_adapter: Option<&Path>,
     ) -> Result<ServerLaunchSpec> {
-        const LAYOUT: GgufLayout = GgufLayout {
-            engine: "strata",
-            default_bin: "strata-server",
-            model_flag: "--model",
-            ctx_flag: "--ctx-size",
-            include_gpu_layers: false,
-            scaled_lora: false,
-        };
-        build_gguf_launch(&LAYOUT, cfg, active_adapter)
+        let model = require_gguf_model(cfg, self.engine_name())?;
+        let managed = &cfg.inference.managed;
+        let program = managed
+            .binary
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("rustingstrata"));
+
+        let mut args = vec![
+            "serve".to_string(),
+            "--model".to_string(),
+            model.to_string_lossy().into_owned(),
+            "--addr".to_string(),
+            format!("{}:{}", managed.host, managed.port),
+            "--gpu".to_string(),
+        ];
+
+        if let Some(adapter) = active_adapter {
+            args.push("--lora".to_string());
+            args.push(format!("{}:{}", adapter.display(), managed.lora_scale));
+        }
+
+        args.extend(managed.extra_args.iter().cloned());
+
+        Ok(ServerLaunchSpec {
+            program,
+            args,
+            env: BTreeMap::new(),
+        })
     }
 }
 
@@ -219,23 +238,24 @@ mod tests {
     #[test]
     fn strata_builds_launch_args_and_custom_binary() {
         let mut cfg = cfg_with_gguf();
-        cfg.inference.managed.binary = Some(PathBuf::from("/opt/bin/custom-strata"));
         cfg.inference.managed.extra_args = vec!["--flash-attn".to_string()];
         let adapter = Path::new("adapters/iter_2.gguf");
 
-        let base = StrataProfile.build_launch(&cfg, None).unwrap();
-        assert_eq!(base.program, PathBuf::from("/opt/bin/custom-strata"));
+        let default_base = StrataProfile.build_launch(&cfg, None).unwrap();
+        assert_eq!(default_base.program, PathBuf::from("rustingstrata"));
         assert_eq!(
-            base.args,
-            "--model models/base.gguf --host 127.0.0.1 --port 9090 --ctx-size 4096 --flash-attn"
+            default_base.args,
+            "serve --model models/base.gguf --addr 127.0.0.1:9090 --gpu --flash-attn"
                 .split(' ')
                 .collect::<Vec<_>>()
         );
 
+        cfg.inference.managed.binary = Some(PathBuf::from("/opt/bin/custom-strata"));
         let with_lora = StrataProfile.build_launch(&cfg, Some(adapter)).unwrap();
+        assert_eq!(with_lora.program, PathBuf::from("/opt/bin/custom-strata"));
         assert_eq!(
             with_lora.args,
-            "--model models/base.gguf --host 127.0.0.1 --port 9090 --ctx-size 4096 --lora adapters/iter_2.gguf --flash-attn"
+            "serve --model models/base.gguf --addr 127.0.0.1:9090 --gpu --lora adapters/iter_2.gguf:0.75 --flash-attn"
                 .split(' ')
                 .collect::<Vec<_>>()
         );
