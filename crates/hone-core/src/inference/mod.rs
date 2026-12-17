@@ -8,9 +8,11 @@ use crate::types::{
     estimate_tokens, split_think_and_answer, ChatMessage, Rollout, Task, ToolCallRecord,
 };
 
+pub mod managed;
 pub mod mock;
 pub mod openai_compat;
 
+pub use managed::{resolve_gguf_lora, ManagedServerEngine, ServerLaunchSpec, ServerProfile};
 pub use mock::MockInferenceEngine;
 pub use openai_compat::OpenAiCompatEngine;
 
