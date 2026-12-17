@@ -8,8 +8,10 @@ use crate::types::{
     estimate_tokens, split_think_and_answer, ChatMessage, Rollout, Task, ToolCallRecord,
 };
 
+pub mod mock;
 pub mod openai_compat;
 
+pub use mock::MockInferenceEngine;
 pub use openai_compat::OpenAiCompatEngine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
