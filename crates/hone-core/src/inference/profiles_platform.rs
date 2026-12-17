@@ -32,8 +32,10 @@ impl ServerProfile for BasaltProfile {
         cfg: &HoneConfig,
         _active_adapter: Option<&Path>,
     ) -> Result<ServerLaunchSpec> {
-        let Some(model) = cfg.model.checkpoint_path.as_ref() else {
-            bail!("basalt inference requires config.model.checkpoint_path to be set");
+        let Some(model) = cfg.model.resolved_inference_path() else {
+            bail!(
+                "basalt inference requires config.model.inference_path or config.model.checkpoint_path to be set"
+            );
         };
         let managed = &cfg.inference.managed;
         let program = managed
@@ -107,8 +109,10 @@ impl ServerProfile for HalogenProfile {
         cfg: &HoneConfig,
         active_adapter: Option<&Path>,
     ) -> Result<ServerLaunchSpec> {
-        let Some(checkpoint) = cfg.model.checkpoint_path.as_ref() else {
-            bail!("halogen inference requires config.model.checkpoint_path to be set (dir or .hgn weights)");
+        let Some(checkpoint) = cfg.model.resolved_inference_path() else {
+            bail!(
+                "halogen inference requires config.model.inference_path or config.model.checkpoint_path to be set (dir or .hgn weights)"
+            );
         };
         let (model_mount, model_in_container) = halogen_model_mount(checkpoint)?;
         let managed = &cfg.inference.managed;
@@ -177,8 +181,7 @@ impl ServerProfile for MlxProfile {
             .unwrap_or_else(|| PathBuf::from("python3"));
         let model = cfg
             .model
-            .checkpoint_path
-            .as_ref()
+            .resolved_inference_path()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| cfg.model.name.clone());
 

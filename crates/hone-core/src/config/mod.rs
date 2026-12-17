@@ -96,6 +96,8 @@ pub struct ModelConfig {
     #[serde(default)]
     pub checkpoint_path: Option<PathBuf>,
     #[serde(default)]
+    pub inference_path: Option<PathBuf>,
+    #[serde(default)]
     pub adapter_dir: Option<PathBuf>,
     #[serde(default = "default_context_length")]
     pub context_length: usize,
@@ -106,9 +108,33 @@ impl Default for ModelConfig {
         Self {
             name: "base-model".to_string(),
             checkpoint_path: None,
+            inference_path: None,
             adapter_dir: None,
             context_length: default_context_length(),
         }
+    }
+}
+
+impl ModelConfig {
+    /// Returns the explicit `inference_path` if set, otherwise falls back to `checkpoint_path`.
+    pub fn resolved_inference_path(&self) -> Option<&Path> {
+        self.inference_path
+            .as_deref()
+            .or(self.checkpoint_path.as_deref())
+    }
+
+    /// Returns `true` for standalone inference-only weight formats (`.gguf`, `.hgn`).
+    pub fn is_inference_only_weight(path: &Path) -> bool {
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf") || ext.eq_ignore_ascii_case("hgn"))
+    }
+
+    /// Returns `checkpoint_path` only when it is not an inference-only weight file.
+    pub fn training_checkpoint_path(&self) -> Option<&Path> {
+        self.checkpoint_path
+            .as_deref()
+            .filter(|p| !Self::is_inference_only_weight(p))
     }
 }
 
@@ -292,5 +318,32 @@ mod tests {
         let h2 = cfg.canonical_hash().unwrap();
         assert_eq!(h1, h2);
         assert_eq!(h1.len(), 64);
+    }
+
+    #[test]
+    fn model_paths_separate_inference_and_training_checkpoints() {
+        let mut model = ModelConfig {
+            checkpoint_path: Some(PathBuf::from("models/base.gguf")),
+            ..Default::default()
+        };
+        assert_eq!(
+            model.resolved_inference_path(),
+            Some(Path::new("models/base.gguf"))
+        );
+        assert_eq!(model.training_checkpoint_path(), None);
+
+        model.checkpoint_path = Some(PathBuf::from("models/base.HGN"));
+        assert_eq!(model.training_checkpoint_path(), None);
+
+        model.checkpoint_path = Some(PathBuf::from("models/hf-dir"));
+        model.inference_path = Some(PathBuf::from("models/quantized.gguf"));
+        assert_eq!(
+            model.resolved_inference_path(),
+            Some(Path::new("models/quantized.gguf"))
+        );
+        assert_eq!(
+            model.training_checkpoint_path(),
+            Some(Path::new("models/hf-dir"))
+        );
     }
 }

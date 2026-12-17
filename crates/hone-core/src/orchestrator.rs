@@ -205,7 +205,7 @@ pub fn build_train_job(
         backend: map_trainer_backend(cfg.training.backend, hw),
         algorithm: map_train_algorithm(cfg.training.algorithm),
         model_name: cfg.model.name.clone(),
-        checkpoint_path: cfg.model.checkpoint_path.clone(),
+        checkpoint_path: cfg.model.training_checkpoint_path().map(Path::to_path_buf),
         resume_adapter_dir,
         batch_path: batch_path.to_path_buf(),
         output_adapter_dir: output_adapter_dir.to_path_buf(),
@@ -652,5 +652,45 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[1].generation, 1);
         assert_eq!(entries[1].status, GenerationStatus::Failed);
+    }
+
+    #[test]
+    fn build_train_job_filters_inference_only_checkpoints() {
+        let hw = test_hw();
+        let batch = Path::new("batch.json");
+        let adapter_dir = Path::new("adapter");
+        let metrics = Path::new("metrics.json");
+
+        for ext_path in ["models/base.gguf", "models/base.hgn"] {
+            let mut cfg = HoneConfig::default();
+            cfg.model.checkpoint_path = Some(PathBuf::from(ext_path));
+            let job = build_train_job(
+                &cfg,
+                &hw,
+                LoraCapability::RestartWithGguf,
+                batch,
+                adapter_dir,
+                metrics,
+                None,
+            );
+            assert_eq!(job.checkpoint_path, None);
+        }
+
+        let mut cfg = HoneConfig::default();
+        cfg.model.checkpoint_path = Some(PathBuf::from("models/hf-checkpoint"));
+        cfg.model.inference_path = Some(PathBuf::from("models/base.gguf"));
+        let job = build_train_job(
+            &cfg,
+            &hw,
+            LoraCapability::RestartWithGguf,
+            batch,
+            adapter_dir,
+            metrics,
+            None,
+        );
+        assert_eq!(
+            job.checkpoint_path,
+            Some(PathBuf::from("models/hf-checkpoint"))
+        );
     }
 }

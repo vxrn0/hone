@@ -16,9 +16,9 @@ pub fn build_tabby_config(
     cfg: &HoneConfig,
     active_adapter: Option<&Path>,
 ) -> Result<serde_json::Value> {
-    let Some(checkpoint) = cfg.model.checkpoint_path.as_ref() else {
+    let Some(checkpoint) = cfg.model.resolved_inference_path() else {
         bail!(
-            "exllamav3 inference requires config.model.checkpoint_path to be set to an EXL3 model directory"
+            "exllamav3 inference requires config.model.inference_path or config.model.checkpoint_path to be set to an EXL3 model directory"
         );
     };
 
@@ -33,7 +33,7 @@ pub fn build_tabby_config(
         .and_then(|n| n.to_str())
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "config.model.checkpoint_path has no valid model directory name: {}",
+                "config.model.inference_path or config.model.checkpoint_path has no valid model directory name: {}",
                 checkpoint.display()
             )
         })?;

@@ -7,10 +7,12 @@ use crate::config::HoneConfig;
 use crate::inference::{LoraCapability, ServerLaunchSpec, ServerProfile};
 
 pub fn require_gguf_model(cfg: &HoneConfig, engine: &str) -> Result<PathBuf> {
-    let Some(path) = cfg.model.checkpoint_path.as_ref() else {
-        bail!("{engine} inference requires config.model.checkpoint_path to be set to a GGUF file");
+    let Some(path) = cfg.model.resolved_inference_path() else {
+        bail!(
+            "{engine} inference requires config.model.inference_path or config.model.checkpoint_path to be set to a GGUF file"
+        );
     };
-    Ok(path.clone())
+    Ok(path.to_path_buf())
 }
 
 struct GgufLayout {
