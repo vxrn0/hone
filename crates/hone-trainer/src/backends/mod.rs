@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod mock;
+pub mod soup;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -236,6 +237,7 @@ pub(crate) fn algorithm_name(algorithm: TrainAlgorithm) -> &'static str {
 pub fn run_training_job(job: &TrainJob) -> Result<TrainMetrics> {
     match job.backend {
         TrainerBackend::Mock => mock::run(job),
+        TrainerBackend::Soup => soup::run(job),
         TrainerBackend::Auto => {
             bail!("TrainerBackend::Auto must be resolved to a concrete backend before execution")
         }
