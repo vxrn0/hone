@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod lorasmith;
 pub mod mock;
 pub mod soup;
 pub mod unsloth;
@@ -240,6 +241,7 @@ pub fn run_training_job(job: &TrainJob) -> Result<TrainMetrics> {
         TrainerBackend::Mock => mock::run(job),
         TrainerBackend::Soup => soup::run(job),
         TrainerBackend::Unsloth => unsloth::run(job),
+        TrainerBackend::Lorasmith => lorasmith::run(job),
         TrainerBackend::Auto => {
             bail!("TrainerBackend::Auto must be resolved to a concrete backend before execution")
         }
