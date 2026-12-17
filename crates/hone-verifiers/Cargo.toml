@@ -1,0 +1,10 @@
+[package]
+name = "hone-verifiers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hone-core = { path = "../hone-core" }
+regex.workspace = true
+serde_json.workspace = true
