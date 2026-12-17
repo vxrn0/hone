@@ -1,0 +1,9 @@
+/target
+/.hone
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+*.safetensors
+*.gguf
