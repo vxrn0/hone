@@ -1,0 +1,20 @@
+[package]
+name = "hone-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "hone"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hone-core = { path = "../hone-core" }
+hone-verifiers = { path = "../hone-verifiers" }
+
+[dev-dependencies]
+tempfile.workspace = true

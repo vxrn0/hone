@@ -42,3 +42,15 @@ jobs:
           if compgen -G "crates/*/Cargo.toml" > /dev/null; then
             cargo test --workspace
           fi
+
+      - name: CLI smoke check (mock init, setup dry-run, doctor, step, __score)
+        run: |
+          TMP_DIR="$(mktemp -d)"
+          cargo run -p hone-cli -- init demo --mock --dir "$TMP_DIR" --output yaml --force
+          cargo run -p hone-cli -- setup --config "$TMP_DIR/hone.yaml" --dry-run
+          cargo run -p hone-cli -- doctor --config "$TMP_DIR/hone.yaml"
+          cargo run -p hone-cli -- step --config "$TMP_DIR/hone.yaml"
+          cargo run -p hone-cli -- ledger --config "$TMP_DIR/hone.yaml"
+          printf '{"items":[{"task_id":"train_json_1","prompt":"Return JSON","completion":"<think>ok</think>{\"status\":\"ok\",\"answer\":\"42\"}"}]}' \
+            | cargo run -p hone-cli -- __score --config "$TMP_DIR/hone.yaml"
+          rm -rf "$TMP_DIR"

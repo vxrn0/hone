@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/hone-core", "crates/hone-verifiers", "crates/hone-trainer"]
+members = ["crates/hone-core", "crates/hone-verifiers", "crates/hone-trainer", "crates/hone-cli"]
 resolver = "2"
 
 [workspace.package]

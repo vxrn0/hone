@@ -1,0 +1,611 @@
+mod starter;
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, bail, Context, Result};
+use clap::{Parser, Subcommand};
+use hone_core::config::{resolve_default_config_path, ConfigFormat, HoneConfig};
+use hone_core::doctor::run_doctor;
+use hone_core::hardware::detect_hardware;
+use hone_core::inference::build_inference_engine;
+use hone_core::ledger::GenerationLedger;
+use hone_core::orchestrator::{Orchestrator, StepSummary};
+use hone_core::setup::{build_setup_plan, execute_setup_plan};
+use hone_core::tiering::plan_memory_tiers;
+use hone_core::types::{
+    estimate_tokens, load_tasks_jsonl, split_think_and_answer, Rollout, Task, VerifierPipeline,
+};
+use hone_verifiers::build_verifier_pipeline;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+const MIB: u64 = 1024 * 1024;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "hone",
+    version,
+    about = "Self-improving RL/RFT post-training loop"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Initialize a starter Hone configuration and task suite
+    Init {
+        project: Option<String>,
+        #[arg(long)]
+        mock: bool,
+        #[arg(long, default_value = "yaml")]
+        output: String,
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Install or verify toolchain and model dependencies
+    Setup {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Run capability-aware preflight checks
+    Doctor {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Plan 3-tier VRAM / RAM / disk-mmap tensor placement
+    Plan {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a single self-improvement generation step
+    Step {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        max_tasks: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run multiple self-improvement generation steps sequentially
+    Run {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long, default_value_t = 3)]
+        steps: usize,
+        #[arg(long)]
+        max_tasks: Option<usize>,
+    },
+    /// Inspect active generation pointer and ledger history
+    Ledger {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Roll back the active pointer to a prior accepted generation
+    Rollback {
+        generation: u64,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long, default_value = "manual rollback")]
+        reason: String,
+    },
+    /// Score completions from stdin JSON using configured verifiers
+    #[command(name = "__score", hide = true)]
+    Score {
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+struct ScoreRequest {
+    items: Vec<ScoreItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ScoreItem {
+    #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    prompt: Option<String>,
+    completion: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ScoreResponse {
+    scores: Vec<f64>,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Init {
+            project,
+            mock,
+            output,
+            dir,
+            force,
+        } => cmd_init(project, mock, &output, dir, force),
+        Commands::Setup { config, dry_run } => cmd_setup(config.as_deref(), dry_run),
+        Commands::Doctor { config, json } => cmd_doctor(config.as_deref(), json),
+        Commands::Plan { config, json } => cmd_plan(config.as_deref(), json),
+        Commands::Step {
+            config,
+            max_tasks,
+            json,
+        } => cmd_step(config.as_deref(), max_tasks, json),
+        Commands::Run {
+            config,
+            steps,
+            max_tasks,
+        } => cmd_run(config.as_deref(), steps, max_tasks),
+        Commands::Ledger { config, json } => cmd_ledger(config.as_deref(), json),
+        Commands::Rollback {
+            generation,
+            config,
+            reason,
+        } => cmd_rollback(generation, config.as_deref(), &reason),
+        Commands::Score { config } => cmd_score(config.as_deref()),
+    }
+}
+
+/// Resolves relative paths inside `cfg` relative to the config file's parent directory.
+pub fn resolve_config_paths(cfg: &mut HoneConfig, config_path: &Path) {
+    let Some(base) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return;
+    };
+    for path in [
+        &mut cfg.work_dir,
+        &mut cfg.data.train_tasks,
+        &mut cfg.data.eval_tasks,
+        &mut cfg.data.replay_buffer_path,
+    ] {
+        if path.is_relative() {
+            *path = base.join(&*path);
+        }
+    }
+    for opt in [
+        &mut cfg.model.checkpoint_path,
+        &mut cfg.model.inference_path,
+        &mut cfg.model.adapter_dir,
+    ] {
+        if let Some(path) = opt.as_mut() {
+            if path.is_relative() {
+                *path = base.join(&*path);
+            }
+        }
+    }
+}
+
+fn load_config(config: Option<&Path>) -> Result<HoneConfig> {
+    let path = config
+        .map(PathBuf::from)
+        .unwrap_or_else(resolve_default_config_path);
+    let mut cfg = HoneConfig::from_file(&path)?;
+    resolve_config_paths(&mut cfg, &path);
+    Ok(cfg)
+}
+
+fn infer_project_name(project: Option<String>, target_dir: &Path) -> String {
+    if let Some(name) = project.filter(|s| !s.trim().is_empty()) {
+        return name;
+    }
+    let from_dir = target_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty() && *s != ".")
+        .map(str::to_string);
+    if let Some(name) = from_dir {
+        return name;
+    }
+    std::env::current_dir()
+        .ok()
+        .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "hone-project".to_string())
+}
+
+fn cmd_init(
+    project: Option<String>,
+    mock: bool,
+    output: &str,
+    dir: Option<PathBuf>,
+    force: bool,
+) -> Result<()> {
+    let target_dir = dir.unwrap_or_else(|| PathBuf::from("."));
+    let format = ConfigFormat::parse_name(output)?;
+    let config_path = target_dir.join(format!("hone.{}", format.extension()));
+    if config_path.exists() && !force {
+        bail!(
+            "config already exists at {} (pass --force to overwrite)",
+            config_path.display()
+        );
+    }
+
+    let project_name = infer_project_name(project, &target_dir);
+    let hw = detect_hardware();
+    let cfg = starter::build_starter_config(&project_name, &hw, mock);
+    let encoded = cfg.to_string_pretty(format)?;
+
+    fs::create_dir_all(&target_dir)
+        .with_context(|| format!("failed to create directory {}", target_dir.display()))?;
+    fs::write(&config_path, encoded)
+        .with_context(|| format!("failed to write config {}", config_path.display()))?;
+
+    let train_path = target_dir.join(&cfg.data.train_tasks);
+    let eval_path = target_dir.join(&cfg.data.eval_tasks);
+    starter::write_tasks_jsonl(&train_path, &starter::starter_train_tasks())?;
+    starter::write_tasks_jsonl(&eval_path, &starter::starter_eval_tasks())?;
+
+    println!("Initialized project '{}'", cfg.project);
+    println!("  config:    {}", config_path.display());
+    println!("  train:     {}", train_path.display());
+    println!("  eval:      {}", eval_path.display());
+    println!(
+        "  backends:  inference={:?}, trainer={:?}",
+        cfg.inference.backend, cfg.training.backend
+    );
+    Ok(())
+}
+
+fn cmd_setup(config: Option<&Path>, dry_run: bool) -> Result<()> {
+    let cfg = load_config(config)?;
+    let hw = detect_hardware();
+    let plan = build_setup_plan(&cfg, &hw);
+    println!(
+        "Setup plan: inference={:?}, trainer={:?}",
+        plan.resolved_inference, plan.resolved_trainer
+    );
+    let logs = execute_setup_plan(&plan, dry_run)?;
+    if logs.is_empty() {
+        println!("No setup steps required.");
+    } else {
+        for line in logs {
+            println!("{line}");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_doctor(config: Option<&Path>, json_out: bool) -> Result<()> {
+    let cfg = load_config(config)?;
+    let report = run_doctor(&cfg);
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", report.format_pretty());
+    }
+    if report.has_failures() {
+        return Err(anyhow!("doctor found failing checks"));
+    }
+    Ok(())
+}
+
+fn cmd_plan(config: Option<&Path>, json_out: bool) -> Result<()> {
+    let cfg = load_config(config)?;
+    let hw = detect_hardware();
+    let plan = plan_memory_tiers(&cfg, &hw)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+    } else {
+        println!("Memory tier plan (source={:?}):", plan.source);
+        println!(
+            "  budgets:       vram={} MB, ram={} MB, activation_reserve={} MB",
+            plan.vram_budget_bytes / MIB,
+            plan.ram_budget_bytes / MIB,
+            plan.activation_reserve_bytes / MIB
+        );
+        println!(
+            "  placement:     vram_pinned={} MB, vram_hot={} MB, ram_stream={} MB, disk_mmap={} MB",
+            plan.vram_pinned_bytes / MIB,
+            plan.vram_hot_cache_bytes / MIB,
+            plan.ram_stream_bytes / MIB,
+            plan.disk_mmap_bytes / MIB
+        );
+        println!(
+            "  total_model:   {} MB (vram_overflow={} MB, ram_overflow={} MB)",
+            plan.total_model_bytes / MIB,
+            plan.vram_overflow_bytes / MIB,
+            plan.ram_overflow_bytes / MIB
+        );
+    }
+    Ok(())
+}
+
+fn cmd_step(config: Option<&Path>, max_tasks: Option<usize>, json_out: bool) -> Result<()> {
+    let cfg = load_config(config)?;
+    let hw = detect_hardware();
+    let ledger = GenerationLedger::open(&cfg.work_dir)?;
+    let active_adapter = ledger.read_active()?.and_then(|a| a.adapter_path);
+    let engine = build_inference_engine(&cfg, &hw, active_adapter)?;
+    let verifier = build_verifier_pipeline(&cfg.verifiers);
+    let orchestrator = Orchestrator::new(&cfg, &hw, engine.as_ref(), &verifier)?;
+    let summary = orchestrator.run_step(max_tasks)?;
+    print_step_summary(&summary, json_out)
+}
+
+fn cmd_run(config: Option<&Path>, steps: usize, max_tasks: Option<usize>) -> Result<()> {
+    let cfg = load_config(config)?;
+    let hw = detect_hardware();
+    let ledger = GenerationLedger::open(&cfg.work_dir)?;
+    let active_adapter = ledger.read_active()?.and_then(|a| a.adapter_path);
+    let engine = build_inference_engine(&cfg, &hw, active_adapter)?;
+    let verifier = build_verifier_pipeline(&cfg.verifiers);
+    let orchestrator = Orchestrator::new(&cfg, &hw, engine.as_ref(), &verifier)?;
+    for _ in 0..steps {
+        let summary = orchestrator.run_step(max_tasks)?;
+        print_step_summary(&summary, false)?;
+    }
+    Ok(())
+}
+
+fn print_step_summary(summary: &StepSummary, json_out: bool) -> Result<()> {
+    if json_out {
+        let payload = json!({
+            "generation": summary.generation,
+            "accepted": summary.accepted,
+            "curation": {
+                "batch_items": summary.curation.batch.items.len(),
+                "preferences": summary.curation.batch.preferences.len(),
+                "zero_variance_groups": summary.curation.zero_variance_groups,
+                "total_rollouts": summary.curation.total_rollouts,
+                "hard_pass_rollouts": summary.curation.hard_pass_rollouts,
+                "replay_added": summary.curation.replay_added,
+            },
+            "train_metrics": summary.train_metrics,
+            "decision": summary.decision,
+            "baseline_metrics": summary.baseline_metrics,
+            "candidate_metrics": summary.candidate_metrics,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        let status = if summary.accepted {
+            "ACCEPTED"
+        } else {
+            "REJECTED"
+        };
+        println!(
+            "gen {} [{}]: reward {:.3} -> {:.3} (delta {:+.3}), pass {:.1}% -> {:.1}%, samples={} (train={})",
+            summary.generation,
+            status,
+            summary.baseline_metrics.mean_reward,
+            summary.candidate_metrics.mean_reward,
+            summary.decision.overall_delta,
+            summary.baseline_metrics.hard_pass_rate * 100.0,
+            summary.candidate_metrics.hard_pass_rate * 100.0,
+            summary.curation.batch.items.len(),
+            summary.train_metrics.samples_used,
+        );
+    }
+    Ok(())
+}
+
+fn cmd_ledger(config: Option<&Path>, json_out: bool) -> Result<()> {
+    let cfg = load_config(config)?;
+    let ledger = GenerationLedger::open(&cfg.work_dir)?;
+    let active = ledger.read_active()?;
+    let entries = ledger.read_entries()?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "active": active,
+                "entries": entries,
+            }))?
+        );
+        return Ok(());
+    }
+
+    match active {
+        Some(a) => println!(
+            "Active: gen {} (adapter: {})",
+            a.generation,
+            a.adapter_path
+                .as_ref()
+                .map_or_else(|| "none".to_string(), |p| p.display().to_string())
+        ),
+        None => println!("Active: none"),
+    }
+    if entries.is_empty() {
+        println!("Ledger is empty.");
+    } else {
+        for e in entries {
+            println!(
+                "  gen {} [{:?}] reward={:.3} pass={:.1}% notes={}",
+                e.generation,
+                e.status,
+                e.metrics.mean_reward,
+                e.metrics.hard_pass_rate * 100.0,
+                e.notes
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_rollback(generation: u64, config: Option<&Path>, reason: &str) -> Result<()> {
+    let cfg = load_config(config)?;
+    let ledger = GenerationLedger::open(&cfg.work_dir)?;
+    let state = ledger.rollback(generation, reason)?;
+    println!(
+        "Rolled back to generation {} (adapter: {})",
+        state.generation,
+        state
+            .adapter_path
+            .as_ref()
+            .map_or_else(|| "none".to_string(), |p| p.display().to_string())
+    );
+    Ok(())
+}
+
+fn cmd_score(config: Option<&Path>) -> Result<()> {
+    let cfg = load_config(config)?;
+    let mut raw = String::new();
+    std::io::stdin()
+        .read_to_string(&mut raw)
+        .context("failed to read score request from stdin")?;
+    let req: ScoreRequest =
+        serde_json::from_str(&raw).context("failed to parse score request JSON from stdin")?;
+    let scores = score_items(&cfg, &req)?;
+    println!("{}", serde_json::to_string(&ScoreResponse { scores })?);
+    Ok(())
+}
+
+fn score_items(cfg: &HoneConfig, req: &ScoreRequest) -> Result<Vec<f64>> {
+    let mut by_id: HashMap<String, Task> = HashMap::new();
+    let mut by_prompt: HashMap<String, Task> = HashMap::new();
+    for path in [&cfg.data.train_tasks, &cfg.data.eval_tasks] {
+        if path.is_file() {
+            for task in load_tasks_jsonl(path)? {
+                by_prompt.insert(task.prompt.clone(), task.clone());
+                by_id.insert(task.id.clone(), task);
+            }
+        }
+    }
+
+    let verifier = build_verifier_pipeline(&cfg.verifiers);
+    let mut scores = Vec::with_capacity(req.items.len());
+    for (idx, item) in req.items.iter().enumerate() {
+        let task = item
+            .task_id
+            .as_deref()
+            .and_then(|id| by_id.get(id))
+            .or_else(|| item.prompt.as_deref().and_then(|p| by_prompt.get(p)))
+            .cloned()
+            .unwrap_or_else(|| Task {
+                id: item
+                    .task_id
+                    .clone()
+                    .unwrap_or_else(|| format!("adhoc_{idx}")),
+                domain: Default::default(),
+                prompt: item.prompt.clone().unwrap_or_default(),
+                system_prompt: None,
+                messages: Vec::new(),
+                constraints: Default::default(),
+                sandbox: None,
+                metadata: serde_json::Value::Null,
+            });
+
+        let (think_text, answer_text, _unclosed) = split_think_and_answer(&item.completion);
+        let think_tokens = think_text.as_deref().map_or(0, estimate_tokens);
+        let answer_tokens = estimate_tokens(&answer_text);
+        let rollout = Rollout {
+            task_id: task.id.clone(),
+            prompt: item.prompt.clone().unwrap_or_else(|| task.prompt.clone()),
+            raw_output: item.completion.clone(),
+            think_text,
+            answer_text,
+            tool_calls: Vec::new(),
+            think_tokens,
+            answer_tokens,
+            mean_logprob: None,
+            token_ids: None,
+            token_logprobs: None,
+        };
+        scores.push(verifier.verify(&task, &rollout).overall_reward);
+    }
+
+    Ok(scores)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn mock_init_setup_doctor_step_end_to_end() {
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("hone.yaml");
+
+        cmd_init(
+            Some("demo".to_string()),
+            true,
+            "yaml",
+            Some(dir.path().to_path_buf()),
+            false,
+        )
+        .unwrap();
+        assert!(cfg_path.is_file());
+        assert!(dir.path().join("tasks/train.jsonl").is_file());
+        assert!(dir.path().join("tasks/eval.jsonl").is_file());
+
+        // Refuses overwrite without --force.
+        assert!(cmd_init(
+            Some("demo".to_string()),
+            true,
+            "yaml",
+            Some(dir.path().to_path_buf()),
+            false,
+        )
+        .is_err());
+
+        let cfg = load_config(Some(&cfg_path)).unwrap();
+        assert_eq!(cfg.work_dir, dir.path().join(".hone"));
+        assert_eq!(cfg.data.train_tasks, dir.path().join("tasks/train.jsonl"));
+        assert_eq!(cfg.data.eval_tasks, dir.path().join("tasks/eval.jsonl"));
+
+        cmd_setup(Some(&cfg_path), true).unwrap();
+        cmd_doctor(Some(&cfg_path), false).unwrap();
+        cmd_step(Some(&cfg_path), None, false).unwrap();
+
+        let ledger = GenerationLedger::open(&cfg.work_dir).unwrap();
+        let active = ledger.read_active().unwrap().unwrap();
+        assert_eq!(active.generation, 1);
+        assert!(active.adapter_path.is_some());
+    }
+
+    #[test]
+    fn score_items_ranks_valid_output_above_broken_chatter() {
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("hone.yaml");
+        cmd_init(
+            Some("score-demo".to_string()),
+            true,
+            "yaml",
+            Some(dir.path().to_path_buf()),
+            false,
+        )
+        .unwrap();
+        let cfg = load_config(Some(&cfg_path)).unwrap();
+
+        let req = ScoreRequest {
+            items: vec![
+                ScoreItem {
+                    task_id: Some("train_json_1".to_string()),
+                    prompt: Some("Return JSON".to_string()),
+                    completion: r#"<think>ok</think>{"status":"ok","answer":"42"}"#.to_string(),
+                },
+                ScoreItem {
+                    task_id: Some("train_json_1".to_string()),
+                    prompt: Some("Return JSON".to_string()),
+                    completion: "Here is the answer:\n<think>working\n{\"status\":\"ok\""
+                        .to_string(),
+                },
+            ],
+        };
+
+        let scores = score_items(&cfg, &req).unwrap();
+        assert_eq!(scores.len(), 2);
+        assert!(
+            scores[0] > scores[1],
+            "expected valid score {} > broken score {}",
+            scores[0],
+            scores[1]
+        );
+    }
+}
