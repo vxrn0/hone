@@ -25,9 +25,7 @@ pub fn build_lorasmith_args(job: &TrainJob, dataset_path: &Path) -> Result<Vec<S
 
     let mut args = vec![
         "train".to_string(),
-        "--model".to_string(),
         model_source(job),
-        "--dataset".to_string(),
         dataset_path.display().to_string(),
         "--output".to_string(),
         job.output_adapter_dir.display().to_string(),
@@ -172,7 +170,16 @@ mod tests {
         job.resume_adapter_dir = Some(resume_dir.clone());
 
         let args = build_lorasmith_args(&job, &ds).unwrap();
-        assert!(args.starts_with(&["train".to_string(), "--model".to_string()]));
+        assert_eq!(
+            &args[..3],
+            &[
+                "train".to_string(),
+                "Qwen/Qwen2.5-7B-Instruct".to_string(),
+                ds.display().to_string(),
+            ]
+        );
+        assert!(!args.contains(&"--model".to_string()));
+        assert!(!args.contains(&"--dataset".to_string()));
         assert!(args.contains(&"--qlora".to_string()));
         assert!(args
             .windows(2)

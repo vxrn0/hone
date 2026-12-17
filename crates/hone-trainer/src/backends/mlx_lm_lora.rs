@@ -66,7 +66,7 @@ pub fn build_mlx_args(job: &TrainJob, data_dir: &Path, iters: usize) -> Result<V
     ];
 
     if job.quantization == QuantizationKind::FourBit {
-        args.push("--load-in-4bit".to_string());
+        args.push("--load-in-4bits".to_string());
     }
     if matches!(
         job.algorithm,
@@ -228,7 +228,7 @@ mod tests {
         rft_job.resume_adapter_dir = Some(resume_dir.clone());
         let rft_args = build_mlx_args(&rft_job, &data_dir, 10).unwrap();
         assert!(rft_args.starts_with(&["-m".to_string(), "mlx_lm_lora.train".to_string()]));
-        assert!(rft_args.contains(&"--load-in-4bit".to_string()));
+        assert!(rft_args.contains(&"--load-in-4bits".to_string()));
         assert!(!rft_args.contains(&"--beta".to_string()));
         assert!(!rft_args.contains(&"--resume-adapter-file".to_string()));
 
@@ -239,7 +239,7 @@ mod tests {
         dpo_job.quantization = QuantizationKind::None;
         dpo_job.resume_adapter_dir = Some(resume_dir);
         let dpo_args = build_mlx_args(&dpo_job, &data_dir, 12).unwrap();
-        assert!(!dpo_args.contains(&"--load-in-4bit".to_string()));
+        assert!(!dpo_args.contains(&"--load-in-4bits".to_string()));
         assert!(dpo_args.windows(2).any(|w| w == ["--beta", "0.05"]));
         assert!(dpo_args
             .windows(2)

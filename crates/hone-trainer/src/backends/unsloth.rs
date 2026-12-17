@@ -18,8 +18,11 @@ use crate::protocol::{
 };
 
 /// Embedded Python worker driving Unsloth QLoRA training across SFT/RFT, DPO, and GRPO.
-pub const UNSLOTH_WORKER_PY: &str = r#"import json
+pub const UNSLOTH_WORKER_PY: &str = r#"import inspect
+import json
 import os
+import shlex
+import subprocess
 import sys
 
 from datasets import load_dataset
@@ -68,11 +71,19 @@ def main() -> None:
         dataset = dataset.map(
             lambda row: {"text": tokenizer.apply_chat_template(row["messages"], tokenize=False)}
         )
+        sft_params = inspect.signature(SFTConfig.__init__).parameters
+        sft_kwargs = dict(common_args)
+        if "max_length" in sft_params:
+            sft_kwargs["max_length"] = spec["max_seq_len"]
+        elif "max_seq_length" in sft_params:
+            sft_kwargs["max_seq_length"] = spec["max_seq_len"]
+        if "dataset_text_field" in sft_params:
+            sft_kwargs["dataset_text_field"] = "text"
         trainer = SFTTrainer(
             model=model,
-            tokenizer=tokenizer,
+            processing_class=tokenizer,
             train_dataset=dataset,
-            args=SFTConfig(**common_args, max_seq_length=spec["max_seq_len"], dataset_text_field="text"),
+            args=SFTConfig(**sft_kwargs),
         )
     elif alg == "dpo":
         from trl import DPOConfig, DPOTrainer
@@ -87,18 +98,41 @@ def main() -> None:
     elif alg == "grpo":
         from trl import GRPOConfig, GRPOTrainer
 
-        def reference_reward(completions, reference_response=None, **kwargs):
-            refs = reference_response or [None] * len(completions)
-            scores = []
-            for comp, ref in zip(completions, refs):
+        score_cmd = os.environ.get("HONE_SCORE_CMD", "").strip()
+        if not score_cmd:
+            raise RuntimeError(
+                "GRPO requires HONE_SCORE_CMD reward hook (e.g. 'hone __score'); "
+                "refusing to run with placeholder rewards"
+            )
+        cmd_argv = shlex.split(score_cmd)
+
+        def external_reward(prompts=None, completions=None, task_id=None, **kwargs):
+            completions = completions or []
+            prompts = prompts or [None] * len(completions)
+            task_ids = task_id or [None] * len(completions)
+            items = []
+            for tid, prompt, comp in zip(task_ids, prompts, completions):
                 text = comp[0]["content"] if isinstance(comp, list) and comp else str(comp)
-                scores.append(1.0 if ref and text.strip() == str(ref).strip() else 0.0)
-            return scores
+                items.append({"task_id": tid, "prompt": prompt, "completion": text})
+            proc = subprocess.run(
+                cmd_argv,
+                input=json.dumps({"items": items}),
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            parsed = json.loads(proc.stdout)
+            scores = parsed["scores"] if isinstance(parsed, dict) else parsed
+            if not isinstance(scores, list) or len(scores) != len(completions):
+                raise RuntimeError(
+                    f"HONE_SCORE_CMD returned invalid score count (expected {len(completions)})"
+                )
+            return [float(s) for s in scores]
 
         trainer = GRPOTrainer(
             model=model,
             processing_class=tokenizer,
-            reward_funcs=reference_reward,
+            reward_funcs=external_reward,
             train_dataset=dataset,
             args=GRPOConfig(
                 **common_args,
@@ -122,6 +156,19 @@ if __name__ == "__main__":
     main()
 "#;
 
+fn has_grpo_score_cmd(job: &TrainJob) -> bool {
+    if job
+        .extra_env
+        .get("HONE_SCORE_CMD")
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return true;
+    }
+    std::env::var("HONE_SCORE_CMD")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
 /// Build the JSON specification consumed by the embedded Unsloth Python worker.
 pub fn build_worker_spec(job: &TrainJob, dataset_path: &Path) -> Result<Value> {
     if !matches!(
@@ -131,6 +178,11 @@ pub fn build_worker_spec(job: &TrainJob, dataset_path: &Path) -> Result<Value> {
         bail!(
             "unsloth backend does not support algorithm '{:?}' (supported: rft, dpo, grpo)",
             job.algorithm
+        );
+    }
+    if job.algorithm == TrainAlgorithm::Grpo && !has_grpo_score_cmd(job) {
+        bail!(
+            "unsloth GRPO requires HONE_SCORE_CMD reward hook (e.g. 'hone __score') in job.extra_env or environment"
         );
     }
 
@@ -163,7 +215,7 @@ pub fn run(job: &TrainJob) -> Result<TrainMetrics> {
     let batch = load_batch(&job.batch_path)?;
     let summary = match job.algorithm {
         TrainAlgorithm::Rft => export_rft_jsonl(&batch, &dataset_path, SftFormat::ChatMl)?,
-        TrainAlgorithm::Dpo => export_dpo_jsonl(&batch, &dataset_path, DpoFormat::Text, 1e-4)?,
+        TrainAlgorithm::Dpo => export_dpo_jsonl(&batch, &dataset_path, DpoFormat::Messages, 1e-4)?,
         TrainAlgorithm::Grpo => export_rl_prompts_jsonl(&batch, &dataset_path)?,
         TrainAlgorithm::Orpo | TrainAlgorithm::Ppo | TrainAlgorithm::Dapo => {
             unreachable!("validated by build_worker_spec")
@@ -277,7 +329,13 @@ mod tests {
         assert_eq!(dpo_spec["load_in_4bit"], false);
         assert_eq!(dpo_spec["kl_beta"], 0.04);
 
-        let grpo_job = sample_job(dir.path(), TrainAlgorithm::Grpo, QuantizationKind::FourBit);
+        let mut grpo_job = sample_job(dir.path(), TrainAlgorithm::Grpo, QuantizationKind::FourBit);
+        if std::env::var("HONE_SCORE_CMD").is_err() {
+            assert!(build_worker_spec(&grpo_job, &ds).is_err());
+        }
+        grpo_job
+            .extra_env
+            .insert("HONE_SCORE_CMD".to_string(), "hone __score".to_string());
         let grpo_spec = build_worker_spec(&grpo_job, &ds).unwrap();
         assert_eq!(grpo_spec["algorithm"], "grpo");
         assert_eq!(grpo_spec["load_in_4bit"], true);
