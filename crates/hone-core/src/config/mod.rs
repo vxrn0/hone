@@ -6,6 +6,10 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub mod inference;
+
+pub use inference::{DecodingParams, InferenceBackendKind, InferenceConfig, ManagedServerConfig};
+
 pub const DEFAULT_CONFIG_CANDIDATES: &[&str] = &["hone.yaml", "hone.yml", "hone.toml", "hone.json"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +143,8 @@ pub struct HoneConfig {
     pub model: ModelConfig,
     #[serde(default)]
     pub data: DataConfig,
+    #[serde(default)]
+    pub inference: InferenceConfig,
 }
 
 impl Default for HoneConfig {
@@ -148,6 +154,7 @@ impl Default for HoneConfig {
             work_dir: default_work_dir(),
             model: ModelConfig::default(),
             data: DataConfig::default(),
+            inference: InferenceConfig::default(),
         }
     }
 }
@@ -201,6 +208,7 @@ impl HoneConfig {
         if !(0.0..=1.0).contains(&self.data.replay_ratio) {
             bail!("config.data.replay_ratio must be in [0.0, 1.0]");
         }
+        self.inference.validate()?;
         Ok(())
     }
 
