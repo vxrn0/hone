@@ -1,4 +1,5 @@
 pub mod config;
+pub mod curation;
 pub mod gate;
 pub mod hardware;
 pub mod inference;
