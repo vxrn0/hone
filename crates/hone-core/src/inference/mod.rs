@@ -8,11 +8,13 @@ use crate::types::{
     estimate_tokens, split_think_and_answer, ChatMessage, Rollout, Task, ToolCallRecord,
 };
 
+pub mod exllamav3;
 pub mod managed;
 pub mod mock;
 pub mod openai_compat;
 pub mod profiles_gguf;
 
+pub use exllamav3::ExllamaV3Profile;
 pub use managed::{resolve_gguf_lora, ManagedServerEngine, ServerLaunchSpec, ServerProfile};
 pub use mock::MockInferenceEngine;
 pub use openai_compat::OpenAiCompatEngine;
