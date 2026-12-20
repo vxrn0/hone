@@ -468,12 +468,8 @@ mod tests {
             seen
         });
 
-        let engine = OpenAiCompatEngine::new(
-            format!("http://{addr}/v1"),
-            "demo-api-model",
-            None,
-            10,
-        );
+        let engine =
+            OpenAiCompatEngine::new(format!("http://{addr}/v1"), "demo-api-model", None, 10);
         engine.health_check().unwrap();
 
         let cfg = InferenceConfig::default();

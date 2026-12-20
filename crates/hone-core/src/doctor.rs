@@ -723,12 +723,15 @@ inference:
 training:
   backend: mock
 "#;
-        let mut cfg = HoneConfig::from_str_with_format(yaml, crate::config::ConfigFormat::Yaml)
-            .unwrap();
+        let mut cfg =
+            HoneConfig::from_str_with_format(yaml, crate::config::ConfigFormat::Yaml).unwrap();
         let hw = make_hw("linux", "x86_64", vec![]);
 
         let report = run_doctor_with_profile(&cfg, &hw);
-        assert_eq!(report.resolved_inference, InferenceBackendKind::OpenaiCompat);
+        assert_eq!(
+            report.resolved_inference,
+            InferenceBackendKind::OpenaiCompat
+        );
         assert_eq!(
             find_check(&report, "inference_compat").severity,
             CheckSeverity::Warn
