@@ -44,7 +44,7 @@ inference:
 
 ## Trainer Backends (Inner Loop)
 
-`hone setup` installs and verifies isolated Python virtual environments under `.hone/venvs/` (via `uv`) and compiled binaries under `.hone/bin/`. When a GGUF-based inference engine or `ollama` is active, Hone converts trained PEFT SafeTensors adapters into GGUF v3 LoRA files using a pure-Rust exporter (`#![forbid(unsafe_code)]`).
+`hone setup` automatically provisions isolated Python virtual environments under `.hone/venvs/` (via `uv`), source builds under `.hone/src/`, and binaries under `.hone/bin/` (including GitHub release downloads for `llama-server` and `basalt`, CMake build for `avalon`, and `tabbyAPI` clone/venv/launcher for `exllamav3`). When a GGUF-based inference engine or `ollama` is active, Hone converts trained PEFT SafeTensors adapters into GGUF v3 LoRA files using a pure-Rust exporter (`#![forbid(unsafe_code)]`).
 
 | Backend (`training.backend`) | Supported Algorithms | Notes |
 | --- | --- | --- |

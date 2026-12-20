@@ -22,7 +22,7 @@ training:
 ## Workspace Crates
 
 - **`hone-core`**: Config parsing, hardware probing, 3-tier VRAM/RAM/disk-mmap planner (`hone plan`), `setup`/`doctor`, inference profiles, Batch v2 curation + replay buffer, `RetentionGate`, ledger, and orchestrator.
-- **`hone-verifiers`**: Composable deterministic verifiers (`strict_if`, `loop_budget`, `code_sandbox`, `answer_match`).
+- **`hone-verifiers`**: Composable deterministic verifiers (`strict_if`, `loop_budget`, `code_sandbox`, `answer_match`, `tool_use`).
 - **`hone-trainer`**: Trainer protocol, JSONL dataset exporters, pure-Rust GGUF v3 LoRA exporter, and trainer backend runners (`#![forbid(unsafe_code)]`).
 - **`hone-cli`**: `hone` CLI binary exposing:
   - `init` — generate `hone.yaml` / `hone.toml` and starter train/eval JSONL tasks (`--mock` for CI)
@@ -30,4 +30,32 @@ training:
   - `doctor` — validate hardware, weights, inference server, and trainer compatibility (`--json`)
   - `plan` — compute 3-tier VRAM / RAM / disk-mmap tensor placement (`--json`)
   - `step` / `run` — execute one generation or `--steps N` sequential generations
+  - `dataset` — `list` built-in presets (`math`, `code`, `json`) or `pull <preset|owner/dataset>` from HuggingFace
   - `ledger` / `rollback` — inspect generation history and roll back active adapter pointers
+
+## Multi-Turn `tool_use` Tasks
+
+Tasks with `domain: tool_use` (or a non-empty `tools` array) execute an OpenAI-compatible multi-turn loop sending `tools` and `tool_choice: "auto"` to `/chat/completions`, feeding back `role: "tool"` messages until the model produces a final answer or reaches `max_turns`:
+
+```json
+{
+  "id": "agent_weather_1",
+  "domain": "tool_use",
+  "prompt": "What is the weather in Tokyo?",
+  "tools": [
+    {
+      "name": "get_weather",
+      "description": "Fetch current weather for a city",
+      "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+      "mock_result": "{\"temp_c\": 22, \"cond\": \"sunny\"}"
+    }
+  ],
+  "constraints": {
+    "required_tools": ["get_weather"],
+    "max_tool_calls": 2,
+    "max_turns": 4
+  }
+}
+```
+
+Use `exec_cmd` instead of `mock_result` to run a live tool command (arguments JSON is passed on stdin, with `HONE_TOOL_NAME` and `HONE_TOOL_ARGS` in env).
