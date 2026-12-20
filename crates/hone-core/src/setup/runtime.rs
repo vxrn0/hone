@@ -28,6 +28,10 @@ impl RuntimeManager {
         self.work_dir.join("bin")
     }
 
+    pub fn src_dir(&self, name: &str) -> PathBuf {
+        self.work_dir.join("src").join(name)
+    }
+
     pub fn venv_dir(&self, name: &str) -> PathBuf {
         self.venvs_dir().join(name)
     }

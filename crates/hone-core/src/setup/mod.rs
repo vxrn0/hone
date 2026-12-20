@@ -1,3 +1,4 @@
+pub mod provision;
 pub mod runtime;
 
 use std::fs;
@@ -8,11 +9,16 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{HoneConfig, InferenceBackendKind, TrainerBackend};
-use crate::hardware::HardwareProfile;
+use crate::hardware::{AcceleratorKind, HardwareProfile};
 
+pub use provision::{ReleaseAssetKind, SetupAction};
 pub use runtime::{find_on_path, RuntimeManager};
 
 const DEFAULT_HALOGEN_IMAGE: &str = "ghcr.io/peonist-ai/halogen-flash-server:latest";
+const LLAMA_CPP_REPO: &str = "ggml-org/llama.cpp";
+const BASALT_REPO: &str = "jesdga95/basalt";
+const AVALON_REPO_URL: &str = "https://github.com/freriadoc/Avalon.git";
+const TABBY_API_REPO_URL: &str = "https://github.com/theroyallab/tabbyAPI.git";
 
 /// A single declarative action required to provision a toolchain or model artifact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +31,10 @@ pub struct SetupStep {
     pub manual_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marker_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+    #[serde(default)]
+    pub action: SetupAction,
 }
 
 /// Complete setup plan resolved from config and probed hardware.
@@ -49,7 +59,7 @@ pub fn build_setup_plan(cfg: &HoneConfig, hw: &HardwareProfile) -> SetupPlan {
     let rt = RuntimeManager::new(&cfg.work_dir);
     let mut steps = Vec::new();
     push_trainer_steps(&mut steps, &rt, resolved_trainer);
-    push_inference_steps(&mut steps, &rt, cfg, resolved_inference);
+    push_inference_steps(&mut steps, &rt, cfg, hw, resolved_inference);
     push_model_download_step(&mut steps, &rt, cfg, resolved_inference, resolved_trainer);
 
     SetupPlan {
@@ -73,28 +83,100 @@ pub fn execute_setup_plan(plan: &SetupPlan, dry_run: bool) -> Result<Vec<String>
             continue;
         }
         if dry_run {
-            let cmd = format_command(&step.program, &step.args);
-            logs.push(format!("[dry-run] {}: {cmd}", step.id));
+            let detail = match &step.action {
+                SetupAction::Command => format_command(&step.program, &step.args),
+                SetupAction::GithubRelease {
+                    repo,
+                    binary_name,
+                    dest_dir,
+                    os,
+                    arch,
+                    accelerator,
+                    ..
+                } => format!(
+                    "download {repo} latest release ({os}/{arch}, {accelerator:?}) -> {}/{}",
+                    dest_dir.display(),
+                    binary_name
+                ),
+                SetupAction::CopyFirstExisting { candidates, dest } => format!(
+                    "copy first existing [{}] -> {}",
+                    candidates
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    dest.display()
+                ),
+                SetupAction::WriteLauncher {
+                    dest,
+                    python_bin,
+                    script_path,
+                } => format!(
+                    "write launcher {} -> {} {}",
+                    dest.display(),
+                    python_bin.display(),
+                    script_path.display()
+                ),
+            };
+            logs.push(format!("[dry-run] {}: {detail}", step.id));
             continue;
         }
 
-        let status = Command::new(&step.program)
-            .args(&step.args)
-            .status()
-            .with_context(|| {
-                format!(
-                    "failed to spawn setup step '{}' ({})",
-                    step.id,
-                    format_command(&step.program, &step.args)
+        match &step.action {
+            SetupAction::Command => {
+                let mut cmd = Command::new(&step.program);
+                cmd.args(&step.args);
+                if let Some(cwd) = &step.cwd {
+                    cmd.current_dir(cwd);
+                }
+                let status = cmd.status().with_context(|| {
+                    format!(
+                        "failed to spawn setup step '{}' ({})",
+                        step.id,
+                        format_command(&step.program, &step.args)
+                    )
+                })?;
+                if !status.success() {
+                    bail!(
+                        "setup step '{}' failed with status {}: {}",
+                        step.id,
+                        status,
+                        format_command(&step.program, &step.args)
+                    );
+                }
+            }
+            SetupAction::GithubRelease {
+                repo,
+                binary_name,
+                dest_dir,
+                asset_kind,
+                os,
+                arch,
+                accelerator,
+            } => {
+                provision::install_github_release(
+                    repo,
+                    binary_name,
+                    dest_dir,
+                    *asset_kind,
+                    os,
+                    arch,
+                    *accelerator,
                 )
-            })?;
-        if !status.success() {
-            bail!(
-                "setup step '{}' failed with status {}: {}",
-                step.id,
-                status,
-                format_command(&step.program, &step.args)
-            );
+                .with_context(|| format!("setup step '{}' failed", step.id))?;
+            }
+            SetupAction::CopyFirstExisting { candidates, dest } => {
+                provision::copy_first_existing(candidates, dest)
+                    .with_context(|| format!("setup step '{}' failed", step.id))?;
+            }
+            SetupAction::WriteLauncher {
+                dest,
+                python_bin,
+                script_path,
+            } => {
+                provision::write_python_launcher(dest, python_bin, script_path)
+                    .with_context(|| format!("setup step '{}' failed", step.id))?;
+            }
         }
         if let Some(marker) = &step.marker_path {
             if let Some(parent) = marker.parent() {
@@ -129,6 +211,8 @@ fn push_uv_venv_steps(
         already_satisfied: venv_ready,
         manual_note: None,
         marker_path: None,
+        cwd: None,
+        action: SetupAction::Command,
     });
     steps.push(SetupStep {
         id: format!("{id_prefix}-install"),
@@ -138,6 +222,8 @@ fn push_uv_venv_steps(
         already_satisfied: install_ready,
         manual_note: None,
         marker_path: Some(rt.venv_marker(venv_name)),
+        cwd: None,
+        action: SetupAction::Command,
     });
 }
 
@@ -161,26 +247,39 @@ fn push_cargo_install_step(
         already_satisfied: satisfied,
         manual_note: None,
         marker_path: None,
+        cwd: None,
+        action: SetupAction::Command,
     });
 }
 
-fn push_manual_bin_step(
+fn push_github_release_step(
     steps: &mut Vec<SetupStep>,
     rt: &RuntimeManager,
+    hw: &HardwareProfile,
     id: &str,
+    repo: &str,
     bin_name: &str,
-    description: &str,
-    manual_note: String,
+    asset_kind: ReleaseAssetKind,
 ) {
     let satisfied = rt.native_bin(bin_name).is_file() || find_on_path(bin_name).is_some();
     steps.push(SetupStep {
         id: id.into(),
-        description: description.into(),
-        program: bin_name.into(),
-        args: Vec::new(),
+        description: format!("Download {bin_name} from {repo} latest GitHub release"),
+        program: "github-release".into(),
+        args: vec![repo.into(), bin_name.into()],
         already_satisfied: satisfied,
-        manual_note: Some(manual_note),
+        manual_note: None,
         marker_path: None,
+        cwd: None,
+        action: SetupAction::GithubRelease {
+            repo: repo.into(),
+            binary_name: bin_name.into(),
+            dest_dir: rt.bin_dir(),
+            asset_kind,
+            os: hw.os.clone(),
+            arch: hw.arch.clone(),
+            accelerator: hw.accelerator,
+        },
     });
 }
 
@@ -232,22 +331,19 @@ fn push_inference_steps(
     steps: &mut Vec<SetupStep>,
     rt: &RuntimeManager,
     cfg: &HoneConfig,
+    hw: &HardwareProfile,
     inference: InferenceBackendKind,
 ) {
     match inference {
         InferenceBackendKind::LlamaCpp => {
-            let dest = rt.native_bin("llama-server");
-            let note = format!(
-                "Build llama.cpp (`cmake -B build && cmake --build build --target llama-server`) and copy `llama-server` to {} (or install via system package manager)",
-                dest.display()
-            );
-            push_manual_bin_step(
+            push_github_release_step(
                 steps,
                 rt,
+                hw,
                 "inference-llama-cpp",
+                LLAMA_CPP_REPO,
                 "llama-server",
-                "Install llama-server binary",
-                note,
+                ReleaseAssetKind::LlamaCpp,
             );
         }
         InferenceBackendKind::Strata => {
@@ -261,18 +357,82 @@ fn push_inference_steps(
         }
         InferenceBackendKind::Avalon => {
             let dest = rt.native_bin("avalon-server");
-            let note = format!(
-                "Build `avalon-server` and copy binary to {}",
-                dest.display()
-            );
-            push_manual_bin_step(
-                steps,
-                rt,
-                "inference-avalon",
-                "avalon-server",
-                "Install avalon-server binary",
-                note,
-            );
+            let bin_ready = dest.is_file() || find_on_path("avalon-server").is_some();
+            let src_dir = rt.src_dir("avalon");
+            let cloned = src_dir.join(".git").exists();
+            let src_str = src_dir.to_string_lossy().into_owned();
+            let mut cmake_args = vec![
+                "-B".into(),
+                "build".into(),
+                "-DCMAKE_BUILD_TYPE=Release".into(),
+            ];
+            match hw.accelerator {
+                AcceleratorKind::Cuda => cmake_args.push("-DGGML_CUDA=ON".into()),
+                AcceleratorKind::Rocm => cmake_args.push("-DGGML_HIP=ON".into()),
+                AcceleratorKind::Vulkan => cmake_args.push("-DGGML_VULKAN=ON".into()),
+                AcceleratorKind::Cpu | AcceleratorKind::Metal => {}
+            }
+            steps.push(SetupStep {
+                id: "inference-avalon-clone".into(),
+                description: "Clone freriadoc/Avalon into .hone/src/avalon".into(),
+                program: "git".into(),
+                args: ["clone", "--depth", "1", AVALON_REPO_URL, &src_str]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                already_satisfied: bin_ready || cloned,
+                manual_note: None,
+                marker_path: None,
+                cwd: None,
+                action: SetupAction::Command,
+            });
+            steps.push(SetupStep {
+                id: "inference-avalon-configure".into(),
+                description: "Configure Avalon CMake build".into(),
+                program: "cmake".into(),
+                args: cmake_args,
+                already_satisfied: bin_ready,
+                manual_note: None,
+                marker_path: None,
+                cwd: Some(src_dir.clone()),
+                action: SetupAction::Command,
+            });
+            steps.push(SetupStep {
+                id: "inference-avalon-build".into(),
+                description: "Build avalon llama-server target".into(),
+                program: "cmake".into(),
+                args: ["--build", "build", "--target", "llama-server", "-j"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                already_satisfied: bin_ready,
+                manual_note: None,
+                marker_path: None,
+                cwd: Some(src_dir.clone()),
+                action: SetupAction::Command,
+            });
+            let built_name = if cfg!(windows) {
+                "llama-server.exe"
+            } else {
+                "llama-server"
+            };
+            steps.push(SetupStep {
+                id: "inference-avalon-install".into(),
+                description: format!("Copy built avalon-server to {}", dest.display()),
+                program: "copy".into(),
+                args: vec![dest.to_string_lossy().into_owned()],
+                already_satisfied: bin_ready,
+                manual_note: None,
+                marker_path: None,
+                cwd: None,
+                action: SetupAction::CopyFirstExisting {
+                    candidates: vec![
+                        src_dir.join("build").join("bin").join(built_name),
+                        src_dir.join("build").join(built_name),
+                    ],
+                    dest,
+                },
+            });
         }
         InferenceBackendKind::ExllamaV3 => {
             let dest = rt.native_bin("tabbyapi");
@@ -282,33 +442,82 @@ fn push_inference_steps(
                 .binary
                 .as_ref()
                 .is_some_and(|p| p.is_file());
-            let venv_ready = rt.venv_tool("exllamav3", "tabbyapi").is_file();
-            let satisfied =
-                custom_ready || venv_ready || dest.is_file() || find_on_path("tabbyapi").is_some();
-            let note = format!(
-                "Install `theroyallab/tabbyAPI` with `exllamav3` (`git clone https://github.com/theroyallab/tabbyAPI && cd tabbyAPI && uv sync` plus `exllamav3`), then place an executable `tabbyapi` launcher at {} (or on PATH / `inference.managed.binary`)",
-                dest.display()
-            );
+            let venv_tool_ready = rt.venv_tool("exllamav3", "tabbyapi").is_file();
+            let bin_ready = custom_ready
+                || venv_tool_ready
+                || dest.is_file()
+                || find_on_path("tabbyapi").is_some();
+            let src_dir = rt.src_dir("tabbyAPI");
+            let src_str = src_dir.to_string_lossy().into_owned();
+            let cloned = src_dir.join(".git").exists();
+            let venv_ready = rt.venv_python("exllamav3").is_file();
+            let install_ready = bin_ready && rt.is_venv_installed("exllamav3");
+            let pkg_spec = match hw.accelerator {
+                AcceleratorKind::Cuda => ".[cu12]",
+                AcceleratorKind::Rocm => ".[rocm]",
+                _ => ".",
+            };
             steps.push(SetupStep {
-                id: "inference-exllamav3".into(),
-                description: "Install theroyallab/tabbyAPI + exllamav3".into(),
-                program: "tabbyapi".into(),
-                args: Vec::new(),
-                already_satisfied: satisfied,
-                manual_note: Some(note),
+                id: "inference-exllamav3-clone".into(),
+                description: "Clone theroyallab/tabbyAPI into .hone/src/tabbyAPI".into(),
+                program: "git".into(),
+                args: ["clone", "--depth", "1", TABBY_API_REPO_URL, &src_str]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                already_satisfied: bin_ready || cloned,
+                manual_note: None,
                 marker_path: None,
+                cwd: None,
+                action: SetupAction::Command,
+            });
+            steps.push(SetupStep {
+                id: "inference-exllamav3-venv".into(),
+                description: "Create uv virtual environment 'exllamav3'".into(),
+                program: "uv".into(),
+                args: rt.uv_create_venv_args("exllamav3"),
+                already_satisfied: bin_ready || venv_ready,
+                manual_note: None,
+                marker_path: None,
+                cwd: None,
+                action: SetupAction::Command,
+            });
+            steps.push(SetupStep {
+                id: "inference-exllamav3-install".into(),
+                description: format!("Install tabbyAPI ({pkg_spec}) into 'exllamav3' venv"),
+                program: "uv".into(),
+                args: rt.uv_pip_install_args("exllamav3", &[pkg_spec]),
+                already_satisfied: install_ready,
+                manual_note: None,
+                marker_path: Some(rt.venv_marker("exllamav3")),
+                cwd: Some(src_dir.clone()),
+                action: SetupAction::Command,
+            });
+            steps.push(SetupStep {
+                id: "inference-exllamav3-launcher".into(),
+                description: format!("Write tabbyapi launcher at {}", dest.display()),
+                program: "write-launcher".into(),
+                args: vec![dest.to_string_lossy().into_owned()],
+                already_satisfied: bin_ready,
+                manual_note: None,
+                marker_path: None,
+                cwd: None,
+                action: SetupAction::WriteLauncher {
+                    dest,
+                    python_bin: rt.venv_python("exllamav3"),
+                    script_path: src_dir.join("main.py"),
+                },
             });
         }
         InferenceBackendKind::Basalt => {
-            let dest = rt.native_bin("basalt");
-            let note = format!("Install Blackwell `basalt` binary into {}", dest.display());
-            push_manual_bin_step(
+            push_github_release_step(
                 steps,
                 rt,
+                hw,
                 "inference-basalt",
+                BASALT_REPO,
                 "basalt",
-                "Install Blackwell basalt binary",
-                note,
+                ReleaseAssetKind::Basalt,
             );
         }
         InferenceBackendKind::Halogen => {
@@ -342,6 +551,8 @@ fn push_inference_steps(
                 already_satisfied: false,
                 manual_note: None,
                 marker_path: None,
+                cwd: None,
+                action: SetupAction::Command,
             });
         }
         InferenceBackendKind::Mlx => {
@@ -363,6 +574,8 @@ fn push_inference_steps(
                 already_satisfied: false,
                 manual_note,
                 marker_path: None,
+                cwd: None,
+                action: SetupAction::Command,
             });
         }
         InferenceBackendKind::Mock
@@ -414,6 +627,8 @@ fn push_model_download_step(
         already_satisfied: local_dir.exists(),
         manual_note: None,
         marker_path: None,
+        cwd: None,
+        action: SetupAction::Command,
     });
 }
 
@@ -522,13 +737,29 @@ mod tests {
         let mut exl_cfg = test_cfg(dir.path());
         exl_cfg.inference.backend = InferenceBackendKind::ExllamaV3;
         let exl_plan = build_setup_plan(&exl_cfg, &hw);
-        assert_eq!(exl_plan.steps.len(), 1);
-        let exl_step = &exl_plan.steps[0];
-        assert_eq!(exl_step.id, "inference-exllamav3");
-        assert!(exl_step.program != "uv");
-        let note = exl_step.manual_note.as_deref().unwrap();
-        assert!(note.contains("theroyallab/tabbyAPI"));
-        assert!(note.contains("exllamav3"));
+        let ids: Vec<&str> = exl_plan.steps.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "inference-exllamav3-clone",
+                "inference-exllamav3-venv",
+                "inference-exllamav3-install",
+                "inference-exllamav3-launcher",
+            ]
+        );
+        assert!(exl_plan.steps.iter().all(|s| s.manual_note.is_none()));
+
+        for (backend, expected_id) in [
+            (InferenceBackendKind::LlamaCpp, "inference-llama-cpp"),
+            (InferenceBackendKind::Basalt, "inference-basalt"),
+            (InferenceBackendKind::Avalon, "inference-avalon-clone"),
+        ] {
+            let mut cfg = test_cfg(dir.path());
+            cfg.inference.backend = backend;
+            let plan = build_setup_plan(&cfg, &hw);
+            assert!(plan.steps.iter().any(|s| s.id == expected_id));
+            assert!(plan.steps.iter().all(|s| s.manual_note.is_none()));
+        }
     }
 
     #[test]
@@ -582,6 +813,8 @@ mod tests {
                 already_satisfied: false,
                 manual_note: None,
                 marker_path: Some(marker.clone()),
+                cwd: None,
+                action: SetupAction::Command,
             }],
         };
 
