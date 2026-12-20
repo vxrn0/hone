@@ -9,6 +9,7 @@ pub enum InferenceBackendKind {
     #[default]
     Auto,
     Mock,
+    #[serde(alias = "api", alias = "API", alias = "Api")]
     OpenaiCompat,
     LlamaCpp,
     Strata,
@@ -64,6 +65,8 @@ pub struct InferenceConfig {
     pub backend: InferenceBackendKind,
     pub base_url: String,
     pub api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub temperature: f64,
     pub top_p: f64,
     pub max_tokens: usize,
@@ -83,6 +86,7 @@ impl Default for InferenceConfig {
             backend: InferenceBackendKind::Auto,
             base_url: "http://127.0.0.1:8080/v1".to_string(),
             api_key_env: None,
+            model: None,
             temperature: 0.7,
             top_p: 0.95,
             max_tokens: 2048,
@@ -99,6 +103,15 @@ impl Default for InferenceConfig {
 }
 
 impl InferenceConfig {
+    /// Returns the explicit `inference.model` override when non-empty, otherwise `fallback`.
+    pub fn resolved_model<'a>(&'a self, fallback: &'a str) -> &'a str {
+        self.model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or(fallback)
+    }
+
     pub fn decoding_for(&self, is_eval: bool) -> DecodingParams {
         if is_eval {
             DecodingParams {
@@ -163,8 +176,32 @@ impl InferenceConfig {
         if !(self.managed.lora_scale.is_finite() && self.managed.lora_scale > 0.0) {
             bail!("config.inference.managed.lora_scale must be finite and > 0.0");
         }
+        if self.backend == InferenceBackendKind::OpenaiCompat {
+            validate_http_base_url(&self.base_url)?;
+        }
         Ok(())
     }
+}
+
+fn validate_http_base_url(raw: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("config.inference.base_url must not be empty when backend is openai_compat/api");
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        bail!("config.inference.base_url must not contain whitespace");
+    }
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .ok_or_else(|| {
+            anyhow::anyhow!("config.inference.base_url must start with http:// or https://")
+        })?;
+    let host_part = rest.split('/').next().unwrap_or("");
+    if host_part.is_empty() || host_part.starts_with(':') {
+        bail!("config.inference.base_url must include a host");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -237,6 +274,61 @@ mod tests {
             serde_json::from_str::<InferenceBackendKind>("\"exllama_v3\"").unwrap(),
             InferenceBackendKind::ExllamaV3
         );
+        for alias in ["\"api\"", "\"API\"", "\"Api\"", "\"openai_compat\""] {
+            assert_eq!(
+                serde_json::from_str::<InferenceBackendKind>(alias).unwrap(),
+                InferenceBackendKind::OpenaiCompat
+            );
+        }
+        for alias in ["api", "API", "Api", "openai_compat"] {
+            let yaml = format!("backend: {alias}\n");
+            let decoded: InferenceConfig = serde_yaml::from_str(&yaml).unwrap();
+            assert_eq!(decoded.backend, InferenceBackendKind::OpenaiCompat);
+            let toml_src = format!("backend = \"{alias}\"\n");
+            let decoded_toml: InferenceConfig = toml::from_str(&toml_src).unwrap();
+            assert_eq!(decoded_toml.backend, InferenceBackendKind::OpenaiCompat);
+        }
+    }
+
+    #[test]
+    fn api_backend_validates_base_url_and_resolves_model_override() {
+        let mut cfg = InferenceConfig {
+            backend: InferenceBackendKind::OpenaiCompat,
+            base_url: "https://api.openai.com/v1".to_string(),
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.resolved_model("fallback-model"), "fallback-model");
+
+        cfg.model = Some("   ".to_string());
+        assert_eq!(cfg.resolved_model("fallback-model"), "fallback-model");
+
+        cfg.model = Some("gpt-4o-mini".to_string());
+        assert_eq!(cfg.resolved_model("fallback-model"), "gpt-4o-mini");
+
+        for bad_url in [
+            "",
+            "   ",
+            "api.openai.com/v1",
+            "ftp://example.com/v1",
+            "https://",
+            "https:///v1",
+            "http://:8080/v1",
+            "https://api.openai.com/v1 extra",
+        ] {
+            cfg.base_url = bad_url.to_string();
+            assert!(
+                cfg.validate().is_err(),
+                "expected invalid base_url to fail: {bad_url:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn model_override_is_skipped_when_none() {
+        let cfg = InferenceConfig::default();
+        let json = serde_json::to_value(&cfg).unwrap();
+        assert!(json.get("model").is_none());
     }
 
     #[test]

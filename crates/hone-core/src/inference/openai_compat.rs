@@ -40,7 +40,7 @@ impl OpenAiCompatEngine {
     pub fn from_config(cfg: &HoneConfig) -> Self {
         Self::new(
             &cfg.inference.base_url,
-            &cfg.model.name,
+            cfg.inference.resolved_model(&cfg.model.name),
             cfg.inference.api_key_env.clone(),
             cfg.inference.timeout_secs,
         )
@@ -48,6 +48,10 @@ impl OpenAiCompatEngine {
 
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
     }
 
     fn resolve_api_key(&self) -> Option<String> {
@@ -59,6 +63,15 @@ impl OpenAiCompatEngine {
             .ok()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
+    }
+
+    fn api_key_hint(&self) -> String {
+        match self.api_key_env.as_deref().map(str::trim) {
+            Some(env_name) if !env_name.is_empty() && self.resolve_api_key().is_none() => {
+                format!("; env var '{env_name}' is not set or empty")
+            }
+            _ => String::new(),
+        }
     }
 
     pub fn chat_messages(req: &GenerateRequest) -> Vec<ChatMessage> {
@@ -243,8 +256,9 @@ impl InferenceEngine for OpenAiCompatEngine {
         }
         let _resp = req.call().with_context(|| {
             format!(
-                "OpenAI-compat health check GET {url} failed (timeout={}s)",
-                self.timeout_secs
+                "OpenAI-compat health check GET {url} failed (timeout={}s){}",
+                self.timeout_secs,
+                self.api_key_hint()
             )
         })?;
         Ok(())
@@ -259,8 +273,9 @@ impl InferenceEngine for OpenAiCompatEngine {
         }
         let mut resp = http_req.send_json(&payload).with_context(|| {
             format!(
-                "OpenAI-compat POST {url} failed (timeout={}s)",
-                self.timeout_secs
+                "OpenAI-compat POST {url} failed (timeout={}s){}",
+                self.timeout_secs,
+                self.api_key_hint()
             )
         })?;
         let body: serde_json::Value = resp
@@ -385,6 +400,92 @@ mod tests {
         assert_eq!(rollout.think_text.as_deref(), Some("First compute 2+2"));
         assert_eq!(rollout.answer_text, "4");
         assert_eq!(rollout.token_logprobs, Some(vec![-0.2, -0.4]));
+    }
+
+    #[test]
+    fn from_config_prefers_inference_model_override() {
+        let mut cfg = HoneConfig::default();
+        cfg.model.name = "Qwen/Qwen2.5-7B-Instruct".to_string();
+        cfg.inference.base_url = "https://openrouter.ai/api/v1/".to_string();
+
+        let fallback = OpenAiCompatEngine::from_config(&cfg);
+        assert_eq!(fallback.base_url(), "https://openrouter.ai/api/v1");
+        assert_eq!(fallback.model(), "Qwen/Qwen2.5-7B-Instruct");
+
+        cfg.inference.model = Some("qwen/qwen-2.5-7b-instruct".to_string());
+        let overridden = OpenAiCompatEngine::from_config(&cfg);
+        assert_eq!(overridden.model(), "qwen/qwen-2.5-7b-instruct");
+    }
+
+    #[test]
+    fn loopback_health_check_and_generate_roundtrip() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for reply in [
+                r#"{"data":[{"id":"demo-api-model"}]}"#,
+                r#"{"choices":[{"message":{"content":"ok"}}]}"#,
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let header_end = loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    assert!(n > 0, "unexpected EOF while reading headers");
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&raw[..header_end]);
+                let content_len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while raw.len() < header_end + content_len {
+                    let n = stream.read(&mut buf).unwrap();
+                    assert!(n > 0, "unexpected EOF while reading body");
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                seen.push(String::from_utf8_lossy(&raw).into_owned());
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    reply.len(),
+                    reply
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+            seen
+        });
+
+        let engine = OpenAiCompatEngine::new(
+            format!("http://{addr}/v1"),
+            "demo-api-model",
+            None,
+            10,
+        );
+        engine.health_check().unwrap();
+
+        let cfg = InferenceConfig::default();
+        let req = GenerateRequest::from_task(&sample_task(), &cfg, 0, true);
+        let res = engine.generate(&req).unwrap();
+        assert_eq!(res.raw_output, "ok");
+
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].starts_with("GET /v1/models HTTP/1.1"));
+        assert!(requests[1].starts_with("POST /v1/chat/completions HTTP/1.1"));
+        assert!(requests[1].contains("demo-api-model"));
     }
 
     #[test]

@@ -149,6 +149,10 @@ pub fn run_doctor_with_profile(cfg: &HoneConfig, hw: &HardwareProfile) -> Doctor
         check_tasks(cfg),
     ];
 
+    if resolved_inference == InferenceBackendKind::OpenaiCompat {
+        checks.push(check_api_endpoint(cfg));
+    }
+
     #[cfg(unix)]
     checks.push(check_disk_space(cfg));
 
@@ -215,8 +219,8 @@ fn check_inference_compat(backend: InferenceBackendKind, hw: &HardwareProfile) -
         }
         InferenceBackendKind::OpenaiCompat => DoctorCheck::warn(
             NAME,
-            "openai_compat reports LoraCapability::None; trained LoRA adapters will not be hot-loaded",
-            None,
+            "openai_compat (alias: api) reports LoraCapability::None; trained LoRA adapters will not be hot-loaded",
+            Some("use a local managed engine (e.g. llama_cpp, strata, exllamav3) if adapter hot-loading is required"),
         ),
         InferenceBackendKind::ExllamaV3 => {
             if hw.accelerator != AcceleratorKind::Cuda {
@@ -236,6 +240,45 @@ fn check_inference_compat(backend: InferenceBackendKind, hw: &HardwareProfile) -
         | InferenceBackendKind::Mock
         | InferenceBackendKind::Auto => {
             DoctorCheck::ok(NAME, format!("{backend:?} inference is compatible"))
+        }
+    }
+}
+
+fn check_api_endpoint(cfg: &HoneConfig) -> DoctorCheck {
+    const NAME: &str = "api_endpoint";
+    let base_url = cfg.inference.base_url.trim().trim_end_matches('/');
+    let model = cfg.inference.resolved_model(&cfg.model.name);
+
+    match cfg.inference.api_key_env.as_deref().map(str::trim) {
+        None => DoctorCheck::ok(
+            NAME,
+            format!("API endpoint {base_url} (model={model}, no api_key_env configured)"),
+        ),
+        Some("") => DoctorCheck::warn(
+            NAME,
+            format!("API endpoint {base_url} (model={model}): api_key_env is empty"),
+            Some("remove api_key_env or set it to the environment variable name holding your API key"),
+        ),
+        Some(env_name) => {
+            let has_key = std::env::var(env_name)
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty());
+            if has_key {
+                DoctorCheck::ok(
+                    NAME,
+                    format!(
+                        "API endpoint {base_url} (model={model}, API key loaded from {env_name})"
+                    ),
+                )
+            } else {
+                DoctorCheck::warn(
+                    NAME,
+                    format!(
+                        "API endpoint {base_url} (model={model}): environment variable '{env_name}' is not set or empty"
+                    ),
+                    Some("export the API key environment variable before running `hone step` or `hone run`"),
+                )
+            }
         }
     }
 }
@@ -377,9 +420,13 @@ fn check_memory_tiering(
     resolved_trainer: TrainerBackend,
 ) -> DoctorCheck {
     const NAME: &str = "memory_tiering";
-    if resolved_inference == InferenceBackendKind::Mock && resolved_trainer == TrainerBackend::Mock
-    {
-        return DoctorCheck::ok(NAME, "skipped in mock mode");
+    if resolved_trainer == TrainerBackend::Mock {
+        if resolved_inference == InferenceBackendKind::Mock {
+            return DoctorCheck::ok(NAME, "skipped in mock mode");
+        }
+        if resolved_inference == InferenceBackendKind::OpenaiCompat {
+            return DoctorCheck::ok(NAME, "skipped for remote API inference with mock trainer");
+        }
     }
 
     match plan_memory_tiers(cfg, hw) {
@@ -660,6 +707,52 @@ mod tests {
         assert_eq!(
             find_check(&run_doctor_with_profile(&cfg, &hw), "trainer_compat").severity,
             CheckSeverity::Ok
+        );
+    }
+
+    #[test]
+    fn api_alias_reports_endpoint_check_and_missing_key_warning() {
+        let yaml = r#"
+project: api-demo
+model:
+  name: Qwen/Qwen2.5-7B-Instruct
+inference:
+  backend: API
+  base_url: https://api.example.com/v1
+  model: qwen/qwen-2.5-7b-instruct
+training:
+  backend: mock
+"#;
+        let mut cfg = HoneConfig::from_str_with_format(yaml, crate::config::ConfigFormat::Yaml)
+            .unwrap();
+        let hw = make_hw("linux", "x86_64", vec![]);
+
+        let report = run_doctor_with_profile(&cfg, &hw);
+        assert_eq!(report.resolved_inference, InferenceBackendKind::OpenaiCompat);
+        assert_eq!(
+            find_check(&report, "inference_compat").severity,
+            CheckSeverity::Warn
+        );
+        let endpoint = find_check(&report, "api_endpoint");
+        assert_eq!(endpoint.severity, CheckSeverity::Ok);
+        assert!(endpoint.message.contains("https://api.example.com/v1"));
+        assert!(endpoint.message.contains("qwen/qwen-2.5-7b-instruct"));
+        let tiering = find_check(&report, "memory_tiering");
+        assert_eq!(tiering.severity, CheckSeverity::Ok);
+        assert!(tiering.message.contains("skipped"));
+
+        cfg.inference.api_key_env = Some("HONE_DEFINITELY_UNSET_API_KEY_12345".to_string());
+        let report_missing_key = run_doctor_with_profile(&cfg, &hw);
+        assert_eq!(
+            find_check(&report_missing_key, "api_endpoint").severity,
+            CheckSeverity::Warn
+        );
+
+        cfg.inference.api_key_env = Some("   ".to_string());
+        let report_empty_key = run_doctor_with_profile(&cfg, &hw);
+        assert_eq!(
+            find_check(&report_empty_key, "api_endpoint").severity,
+            CheckSeverity::Warn
         );
     }
 }
