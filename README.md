@@ -2,20 +2,54 @@
 
 Verifier-driven **Recursive Self-Improvement (RSI)** runtime for LLMs.
 
-Hone is not another LoRA/fine-tuning library. It owns the recursive outer loop—wrapping pluggable trainers (`soup`, `unsloth`, `verl`, etc.) with deterministic verification, replay, regression gating, and rollback so improvements compound and regressions don't.
+Trainer toolkits like `soup`, `unsloth`, `oumi`, `verl`, `mlx_lm_lora`, and `lorasmith` run a single LoRA/RL update on a prepared dataset. Hone owns the outer loop around them—generating fresh rollouts from the active model, verifying them deterministically, gating every update against regressions, and chaining only verified improvements across generations.
+
+## How a Generation Works
 
 ```mermaid
-flowchart LR
-    P(["Active parent<br/>(gen N)"]) --> R["Rollouts"]
-    R --> V["Deterministic<br/>verifiers"]
-    V --> C["Curate + replay<br/>(Batch v2)"]
-    C --> T["Trainer backend<br/>(weight update)"]
-    T --> E["Greedy eval<br/>(temp = 0.0)"]
-    E --> G{"RetentionGate"}
-    G -->|"pass"| P1(["Promote<br/>(gen N+1)"])
-    G -.->|"fail · rollback"| P
-    P1 --> R
+flowchart TD
+    G0(["Active model · gen N"])
+
+    subgraph COLLECT ["1. Collect & filter signal  (hone step)"]
+        direction LR
+        R["Rollouts<br/>Sample multiple answers<br/>per training task"]
+        V["Deterministic verifiers<br/>Run tests, schema checks,<br/>answer match & loop limits"]
+        C["Curate + replay<br/>Drop empty or flat groups;<br/>mix past passing answers"]
+        R --> V --> C
+    end
+
+    subgraph UPDATE ["2. Update & evaluate"]
+        direction LR
+        T["Train candidate<br/>One LoRA/RL step via<br/>soup / unsloth / verl / etc."]
+        E["Greedy eval<br/>Score candidate at temp = 0.0<br/>on held-out eval tasks"]
+        T --> E
+    end
+
+    GATE{"RetentionGate<br/>Improved without<br/>regressions?"}
+    PROMOTE(["Promote → gen N+1<br/>Record lineage in ledger<br/>& load as next parent"])
+    ROLLBACK(["Rollback → gen N<br/>Revert active adapter<br/>& record failure"])
+
+    G0 --> COLLECT
+    COLLECT --> UPDATE
+    UPDATE --> GATE
+    GATE -- "pass" --> PROMOTE
+    GATE -- "fail" --> ROLLBACK
+    PROMOTE -. "next generation" .-> G0
+    ROLLBACK -. "try next batch" .-> G0
+
+    style PROMOTE stroke:#10b981,stroke-width:2px
+    style ROLLBACK stroke:#f43f5e,stroke-width:2px
+    style GATE stroke:#d97706,stroke-width:2px
+    style G0 stroke:#d97706,stroke-width:2px
 ```
+
+| RSI failure mode | How Hone handles it |
+| --- | --- |
+| Reward hacking / judge drift | Deterministic verifiers (`code_sandbox`, `strict_if`, `answer_match`, `loop_budget`) |
+| Collapse & catastrophic forgetting | Filters empty/zero-variance groups, resamples dynamically, mixes past wins from a replay buffer |
+| Compounding regressions | Greedy eval (`temp = 0.0`), per-task diff gate, atomic JSONL lineage, and automatic rollback |
+
+## Architecture
 
 | Layer | Role | Tools |
 | --- | --- | --- |
