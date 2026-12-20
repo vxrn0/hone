@@ -8,6 +8,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
 use hone_core::config::{resolve_default_config_path, ConfigFormat, HoneConfig};
+use hone_core::dataset::{
+    pull_dataset, write_tasks_jsonl as write_dataset_jsonl, PullRequest, PullSummary,
+    BUILTIN_PRESETS,
+};
 use hone_core::doctor::run_doctor;
 use hone_core::hardware::detect_hardware;
 use hone_core::inference::build_inference_engine;
@@ -16,7 +20,8 @@ use hone_core::orchestrator::{Orchestrator, StepSummary};
 use hone_core::setup::{build_setup_plan, execute_setup_plan};
 use hone_core::tiering::plan_memory_tiers;
 use hone_core::types::{
-    estimate_tokens, load_tasks_jsonl, split_think_and_answer, Rollout, Task, VerifierPipeline,
+    estimate_tokens, load_tasks_jsonl, split_think_and_answer, Rollout, Task, TaskDomain,
+    VerifierPipeline,
 };
 use hone_verifiers::build_verifier_pipeline;
 use serde::{Deserialize, Serialize};
@@ -103,12 +108,53 @@ enum Commands {
         #[arg(long, default_value = "manual rollback")]
         reason: String,
     },
+    /// List or pull task datasets from HuggingFace
+    Dataset {
+        #[command(subcommand)]
+        action: DatasetAction,
+    },
     /// Score completions from stdin JSON using configured verifiers
     #[command(name = "__score", hide = true)]
     Score {
         #[arg(long)]
         config: Option<PathBuf>,
     },
+}
+
+#[derive(Debug, clap::Args)]
+struct DatasetPullArgs {
+    /// Built-in preset (math, code, json) or HuggingFace repo ID (owner/dataset)
+    source: String,
+    #[arg(long)]
+    config: Option<PathBuf>,
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long)]
+    eval_out: Option<PathBuf>,
+    #[arg(long, default_value_t = 100)]
+    limit: usize,
+    #[arg(long, default_value_t = 25)]
+    eval_limit: usize,
+    #[arg(long)]
+    hf_config: Option<String>,
+    #[arg(long)]
+    split: Option<String>,
+    #[arg(long)]
+    eval_split: Option<String>,
+    #[arg(long)]
+    domain: Option<String>,
+    #[arg(long)]
+    append: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum DatasetAction {
+    /// List built-in HuggingFace dataset presets
+    List,
+    /// Download and convert a preset or HuggingFace dataset repo into Hone JSONL tasks
+    Pull(Box<DatasetPullArgs>),
 }
 
 #[derive(Debug, Deserialize)]
@@ -159,6 +205,10 @@ fn main() -> Result<()> {
             config,
             reason,
         } => cmd_rollback(generation, config.as_deref(), &reason),
+        Commands::Dataset { action } => match action {
+            DatasetAction::List => cmd_dataset_list(),
+            DatasetAction::Pull(args) => cmd_dataset_pull(*args),
+        },
         Commands::Score { config } => cmd_score(config.as_deref()),
     }
 }
@@ -462,6 +512,104 @@ fn cmd_rollback(generation: u64, config: Option<&Path>, reason: &str) -> Result<
             .as_ref()
             .map_or_else(|| "none".to_string(), |p| p.display().to_string())
     );
+    Ok(())
+}
+
+fn cmd_dataset_list() -> Result<()> {
+    println!("Built-in HuggingFace dataset presets:");
+    for preset in BUILTIN_PRESETS {
+        println!(
+            "  {:<6} {:<32} domain={:?}  {}",
+            preset.name, preset.hf_dataset, preset.domain, preset.description
+        );
+    }
+    println!("\nYou can also pass any HuggingFace repo ID: hone dataset pull owner/dataset");
+    Ok(())
+}
+
+fn parse_domain_arg(raw: &str) -> Result<TaskDomain> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "strict_if" | "strict-if" | "json" => Ok(TaskDomain::StrictIf),
+        "reasoning" | "math" => Ok(TaskDomain::Reasoning),
+        "code" => Ok(TaskDomain::Code),
+        "tool_use" | "tool-use" | "tools" => Ok(TaskDomain::ToolUse),
+        other => {
+            bail!("invalid --domain '{other}'; expected strict_if, reasoning, code, or tool_use")
+        }
+    }
+}
+
+fn cmd_dataset_pull(args: DatasetPullArgs) -> Result<()> {
+    let domain_override = args.domain.as_deref().map(parse_domain_arg).transpose()?;
+
+    let cfg_paths = if args.out.is_none() || args.eval_out.is_none() {
+        let candidate = args
+            .config
+            .clone()
+            .unwrap_or_else(resolve_default_config_path);
+        if args.config.is_some() || candidate.is_file() {
+            let (cfg, _) = load_config(Some(&candidate))?;
+            Some((cfg.data.train_tasks, cfg.data.eval_tasks))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let train_path = args
+        .out
+        .or_else(|| cfg_paths.as_ref().map(|(t, _)| t.clone()))
+        .unwrap_or_else(|| PathBuf::from("tasks/train.jsonl"));
+    let eval_path = args
+        .eval_out
+        .or_else(|| cfg_paths.as_ref().map(|(_, e)| e.clone()))
+        .unwrap_or_else(|| PathBuf::from("tasks/eval.jsonl"));
+
+    let pulled = pull_dataset(&PullRequest {
+        source: args.source,
+        hf_config: args.hf_config,
+        split: args.split,
+        eval_split: args.eval_split,
+        domain_override,
+        train_limit: args.limit,
+        eval_limit: args.eval_limit,
+    })?;
+
+    let train_count = write_dataset_jsonl(&train_path, &pulled.train_tasks, args.append)?;
+    let (eval_count, eval_path_str) = if !pulled.eval_tasks.is_empty() {
+        let count = write_dataset_jsonl(&eval_path, &pulled.eval_tasks, args.append)?;
+        (count, Some(eval_path.display().to_string()))
+    } else {
+        (0, None)
+    };
+
+    let summary = PullSummary {
+        hf_dataset: pulled.hf_dataset,
+        hf_config: pulled.hf_config,
+        train_split: pulled.train_split,
+        eval_split: pulled.eval_split,
+        train_count,
+        eval_count,
+        train_path: train_path.display().to_string(),
+        eval_path: eval_path_str,
+    };
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+    } else {
+        println!(
+            "Pulled {} (config={}, split={}):",
+            summary.hf_dataset, summary.hf_config, summary.train_split
+        );
+        println!(
+            "  train: {} task(s) -> {}",
+            summary.train_count, summary.train_path
+        );
+        if let Some(ep) = &summary.eval_path {
+            println!("  eval:  {} task(s) -> {}", summary.eval_count, ep);
+        }
+    }
     Ok(())
 }
 
