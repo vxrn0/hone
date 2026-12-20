@@ -419,7 +419,7 @@ pub fn export_lora_gguf(
     buf.extend_from_slice(&4u64.to_le_bytes());
 
     push_kv_str(&mut buf, "general.type", "adapter");
-    push_kv_str(&mut buf, "general.adapter.type", "lora");
+    push_kv_str(&mut buf, "adapter.type", "lora");
     push_kv_str(&mut buf, "general.architecture", &architecture);
     push_kv_f32(&mut buf, "adapter.lora.alpha", lora_alpha);
 
@@ -695,7 +695,7 @@ mod tests {
             assert_eq!(read_u32_le(&bytes, &mut cur), GGUF_TYPE_STRING);
             assert_eq!(read_gguf_str(&bytes, &mut cur), "adapter");
 
-            assert_eq!(read_gguf_str(&bytes, &mut cur), "general.adapter.type");
+            assert_eq!(read_gguf_str(&bytes, &mut cur), "adapter.type");
             assert_eq!(read_u32_le(&bytes, &mut cur), GGUF_TYPE_STRING);
             assert_eq!(read_gguf_str(&bytes, &mut cur), "lora");
 

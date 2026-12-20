@@ -56,8 +56,7 @@ fn build_gguf_launch(
         let adapter_str = adapter.to_string_lossy().into_owned();
         if layout.scaled_lora {
             args.push("--lora-scaled".to_string());
-            args.push(adapter_str);
-            args.push(managed.lora_scale.to_string());
+            args.push(format!("{adapter_str}:{}", managed.lora_scale));
         } else {
             args.push("--lora".to_string());
             args.push(adapter_str);
@@ -228,7 +227,7 @@ mod tests {
             let with_lora = profile.build_launch(&cfg, Some(adapter)).unwrap();
             assert_eq!(
                 with_lora.args,
-                "-m models/base.gguf --host 127.0.0.1 --port 9090 -c 4096 -ngl 32 --lora-scaled adapters/iter_1.gguf 0.75 --threads 8"
+                "-m models/base.gguf --host 127.0.0.1 --port 9090 -c 4096 -ngl 32 --lora-scaled adapters/iter_1.gguf:0.75 --threads 8"
                     .split(' ')
                     .collect::<Vec<_>>()
             );
