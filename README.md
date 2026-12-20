@@ -57,20 +57,35 @@ flowchart TD
 | **Weight Update** | Single LoRA / QLoRA / RL training step | `soup`, `unsloth`, `oumi`, `verl`, `mlx_lm_lora`, `lorasmith` |
 | **Inference** | Serve active adapter & sample rollouts | `llama_cpp`, `strata`, `exllamav3`, `avalon`, `halogen`, `mlx`, `ollama`, OpenAI API |
 
+## Install
+
+Prebuilt binaries for Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/vxrn0/hone/main/install.sh | sh
+```
+
+Optional env vars: `HONE_VERSION=v0.1.0-beta.1` (pin a version) and `HONE_INSTALL_DIR=/usr/local/bin` (default: `~/.local/bin`).
+
+From source:
+
+```bash
+cargo install --git https://github.com/vxrn0/hone --locked hone-cli
+```
+
 ## Quickstart
 
 **Offline smoke test** (mock inference + trainer):
 
 ```bash
-cargo run -p hone-cli -- init demo --mock
-cargo run -p hone-cli -- step
-cargo run -p hone-cli -- ledger
+hone init demo --mock
+hone step
+hone ledger
 ```
 
 **Real hardware**:
 
 ```bash
-cargo install --path crates/hone-cli
 hone init my-project
 hone setup        # isolated toolchains under .hone/
 hone doctor       # preflight check
