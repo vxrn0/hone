@@ -196,11 +196,21 @@ fn make_batch_item(
     report: &VerificationReport,
     advantage: f64,
 ) -> TrainBatchItem {
+    let messages = if rollout.transcript.len() > 1
+        && rollout
+            .transcript
+            .last()
+            .is_some_and(|m| m.role == "assistant" && m.tool_calls.is_empty())
+    {
+        rollout.transcript[..rollout.transcript.len() - 1].to_vec()
+    } else {
+        task.messages.clone()
+    };
     TrainBatchItem {
         task_id: task.id.clone(),
         prompt: task.prompt.clone(),
         system_prompt: task.system_prompt.clone(),
-        messages: task.messages.clone(),
+        messages,
         response: rollout.raw_output.clone(),
         reward: report.overall_reward,
         advantage: if advantage.is_finite() {

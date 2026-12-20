@@ -7,11 +7,13 @@ pub mod answer_match;
 pub mod code_sandbox;
 pub mod loop_budget;
 pub mod strict_if;
+pub mod tool_use;
 
 pub use answer_match::AnswerMatchVerifier;
 pub use code_sandbox::CodeSandboxVerifier;
 pub use loop_budget::LoopBudgetVerifier;
 pub use strict_if::StrictIfVerifier;
+pub use tool_use::ToolUseVerifier;
 
 /// Evaluates a single verification dimension on a rollout.
 pub trait Verifier: Send + Sync {
@@ -81,6 +83,7 @@ pub fn build_verifier_pipeline(cfg: &VerifiersConfig) -> CompositeVerifier {
     if cfg.answer_match.enabled {
         verifiers.push(Box::new(AnswerMatchVerifier::new(cfg.answer_match.clone())));
     }
+    verifiers.push(Box::new(ToolUseVerifier::default()));
     CompositeVerifier::new(verifiers)
 }
 
