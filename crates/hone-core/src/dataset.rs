@@ -265,6 +265,7 @@ fn map_gsm8k_row(row: &Value, default_id: &str) -> Option<Task> {
         prompt: format!("{question}\nWrap your final numeric answer in <answer>...</answer>."),
         system_prompt: None,
         messages: Vec::new(),
+        tools: Vec::new(),
         constraints: TaskConstraints {
             format: OutputFormat::ExactTag,
             exact_tag: Some("answer".to_string()),
@@ -333,6 +334,7 @@ fn map_mbpp_row(row: &Value, default_id: &str) -> Option<Task> {
         prompt: format!("{prompt}\nReturn only a ```python ... ``` code block."),
         system_prompt: None,
         messages: Vec::new(),
+        tools: Vec::new(),
         constraints: TaskConstraints {
             format: OutputFormat::CodeBlock,
             expected_language: Some("python".to_string()),
@@ -352,6 +354,7 @@ fn map_json_mode_row(row: &Value, default_id: &str) -> Option<Task> {
         prompt,
         system_prompt,
         messages,
+        tools: Vec::new(),
         constraints: TaskConstraints {
             format: OutputFormat::JsonObject,
             required_keys,
@@ -427,6 +430,7 @@ fn map_generic_row(row: &Value, default_id: &str, domain: TaskDomain) -> Option<
         prompt,
         system_prompt,
         messages,
+        tools: Vec::new(),
         constraints,
         sandbox: None,
         metadata: Value::Null,
@@ -451,7 +455,7 @@ fn extract_prompt_and_messages(val: &Value) -> Option<(Option<String>, Vec<ChatM
         if role == "system" && system_prompt.is_none() {
             system_prompt = Some(content.clone());
         } else {
-            messages.push(ChatMessage { role, content });
+            messages.push(ChatMessage::new(role, content));
         }
     }
     let last_user_prompt = messages

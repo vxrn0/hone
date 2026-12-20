@@ -676,6 +676,7 @@ mod tests {
                 prompt: "hi".to_string(),
                 system_prompt: None,
                 messages: Vec::new(),
+                tools: Vec::new(),
                 constraints: Default::default(),
                 sandbox: None,
                 metadata: serde_json::Value::Null,

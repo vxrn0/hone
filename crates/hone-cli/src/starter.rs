@@ -97,6 +97,7 @@ fn json_task(id: &str, prompt: &str) -> Task {
         prompt: prompt.to_string(),
         system_prompt: None,
         messages: Vec::new(),
+        tools: Vec::new(),
         constraints: TaskConstraints {
             format: OutputFormat::JsonObject,
             required_keys: vec!["status".to_string(), "answer".to_string()],
@@ -114,6 +115,7 @@ fn reasoning_task(id: &str, prompt: &str) -> Task {
         prompt: prompt.to_string(),
         system_prompt: None,
         messages: Vec::new(),
+        tools: Vec::new(),
         constraints: TaskConstraints {
             format: OutputFormat::ExactTag,
             exact_tag: Some("answer".to_string()),

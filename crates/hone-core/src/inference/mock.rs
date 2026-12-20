@@ -115,6 +115,7 @@ impl MockInferenceEngine {
                 "42"
             };
             let duplicate_call = ToolCallRecord {
+                id: Some("mock_dup".to_string()),
                 name: "read_file".to_string(),
                 arguments: r#"{"path":"main.py"}"#.to_string(),
             };
@@ -141,7 +142,22 @@ impl InferenceEngine for MockInferenceEngine {
 
     fn generate(&self, req: &GenerateRequest) -> Result<GenerateResponse> {
         let good = self.should_succeed(req);
-        let (raw_output, tool_calls) = Self::synthesize_output(&req.prompt, good);
+        let (mut raw_output, mut tool_calls) = Self::synthesize_output(&req.prompt, good);
+
+        if !req.tools.is_empty() && good {
+            let saw_tool_result = req.messages.iter().any(|m| m.role == "tool");
+            if !saw_tool_result {
+                raw_output = String::new();
+                tool_calls = vec![ToolCallRecord {
+                    id: Some("mock_call_1".to_string()),
+                    name: req.tools[0].name.clone(),
+                    arguments: "{}".to_string(),
+                }];
+            } else {
+                raw_output = "<think>reviewed tool result</think>\n42".to_string();
+                tool_calls.clear();
+            }
+        }
 
         let (mean_logprob, token_ids, token_logprobs) = if req.decoding.request_logprobs {
             if good {
@@ -194,6 +210,7 @@ mod tests {
             prompt: "Return JSON with status and answer".to_string(),
             system_prompt: None,
             messages: vec![],
+            tools: vec![],
             decoding: DecodingParams {
                 temperature: 0.7,
                 top_p: 0.9,

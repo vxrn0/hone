@@ -213,6 +213,7 @@ mod tests {
             prompt: "Solve".into(),
             system_prompt: None,
             messages: vec![],
+            tools: vec![],
             constraints: TaskConstraints {
                 max_think_tokens: max_think,
                 ..Default::default()
@@ -230,6 +231,8 @@ mod tests {
             think_text: think_text.map(str::to_string),
             answer_text: "done".into(),
             tool_calls: vec![],
+            turns: 1,
+            transcript: vec![],
             think_tokens,
             answer_tokens: 1,
             mean_logprob: None,
@@ -281,10 +284,12 @@ mod tests {
         let mut r = rollout("ok", None, 0);
         r.tool_calls = vec![
             ToolCallRecord {
+                id: None,
                 name: "search".into(),
                 arguments: r#"{"a":1,"b":2}"#.into(),
             },
             ToolCallRecord {
+                id: None,
                 name: "search".into(),
                 arguments: r#"{ "b": 2, "a": 1 }"#.into(),
             },

@@ -713,6 +713,7 @@ mod tests {
             prompt: "Fix code".into(),
             system_prompt: None,
             messages: vec![],
+            tools: vec![],
             constraints: TaskConstraints {
                 required_edit_targets,
                 ..Default::default()
@@ -730,6 +731,8 @@ mod tests {
             think_text: None,
             answer_text: answer_text.into(),
             tool_calls: vec![],
+            turns: 1,
+            transcript: vec![],
             think_tokens: 0,
             answer_tokens: 1,
             mean_logprob: None,

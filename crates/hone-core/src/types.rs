@@ -36,10 +36,78 @@ pub enum SandboxApplyMode {
     UnifiedDiff,
 }
 
+fn default_tool_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {}
+    })
+}
+
+/// Tool schema exposed to models via OpenAI-compatible `tools` payloads.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_tool_parameters")]
+    pub parameters: serde_json::Value,
+    /// Optional deterministic tool response used when no `exec_cmd` is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mock_result: Option<String>,
+    /// Optional shell command run with tool arguments JSON on stdin and `HONE_TOOL_NAME` in env.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_cmd: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCallRecord>,
+}
+
+impl ChatMessage {
+    pub fn new(role: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            content: content.into(),
+            tool_call_id: None,
+            name: None,
+            tool_calls: Vec::new(),
+        }
+    }
+
+    pub fn assistant_tool_calls(
+        content: impl Into<String>,
+        tool_calls: Vec<ToolCallRecord>,
+    ) -> Self {
+        Self {
+            role: "assistant".to_string(),
+            content: content.into(),
+            tool_call_id: None,
+            name: None,
+            tool_calls,
+        }
+    }
+
+    pub fn tool_result(
+        tool_call_id: impl Into<String>,
+        name: impl Into<String>,
+        content: impl Into<String>,
+    ) -> Self {
+        Self {
+            role: "tool".to_string(),
+            content: content.into(),
+            tool_call_id: Some(tool_call_id.into()),
+            name: Some(name.into()),
+            tool_calls: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -54,6 +122,8 @@ pub struct TaskConstraints {
     pub regex_match: Option<String>,
     pub max_think_tokens: Option<usize>,
     pub max_tool_calls: Option<usize>,
+    pub max_turns: Option<usize>,
+    pub required_tools: Vec<String>,
     pub expected_language: Option<String>,
     pub required_edit_targets: Vec<String>,
     pub expected_answer: Option<String>,
@@ -93,6 +163,8 @@ pub struct Task {
     #[serde(default)]
     pub messages: Vec<ChatMessage>,
     #[serde(default)]
+    pub tools: Vec<ToolDefinition>,
+    #[serde(default)]
     pub constraints: TaskConstraints,
     #[serde(default)]
     pub sandbox: Option<SandboxSpec>,
@@ -102,6 +174,8 @@ pub struct Task {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolCallRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub name: String,
     pub arguments: String,
 }
@@ -116,6 +190,10 @@ pub struct Rollout {
     pub answer_text: String,
     #[serde(default)]
     pub tool_calls: Vec<ToolCallRecord>,
+    #[serde(default)]
+    pub turns: usize,
+    #[serde(default)]
+    pub transcript: Vec<ChatMessage>,
     #[serde(default)]
     pub think_tokens: usize,
     #[serde(default)]

@@ -80,29 +80,82 @@ impl OpenAiCompatEngine {
         if !starts_with_system {
             if let Some(sys) = &req.system_prompt {
                 if !sys.trim().is_empty() {
-                    out.push(ChatMessage {
-                        role: "system".to_string(),
-                        content: sys.clone(),
-                    });
+                    out.push(ChatMessage::new("system", sys.clone()));
                 }
             }
         }
         out.extend(req.messages.iter().cloned());
 
+        let in_tool_continuation = out
+            .last()
+            .is_some_and(|m| m.role == "tool" || !m.tool_calls.is_empty());
         let prompt_matches_last = out
             .last()
             .is_some_and(|m| m.role == "user" && m.content == req.prompt);
-        if !prompt_matches_last && (!req.prompt.is_empty() || out.is_empty()) {
-            out.push(ChatMessage {
-                role: "user".to_string(),
-                content: req.prompt.clone(),
-            });
+        if !in_tool_continuation
+            && !prompt_matches_last
+            && (!req.prompt.is_empty() || out.is_empty())
+        {
+            out.push(ChatMessage::new("user", req.prompt.clone()));
         }
         out
     }
 
+    fn serialize_messages(messages: &[ChatMessage]) -> Vec<serde_json::Value> {
+        messages
+            .iter()
+            .map(|m| {
+                if m.role == "tool" {
+                    let mut obj = serde_json::json!({
+                        "role": "tool",
+                        "content": m.content,
+                    });
+                    if let Some(id) = &m.tool_call_id {
+                        obj["tool_call_id"] = serde_json::Value::String(id.clone());
+                    }
+                    if let Some(name) = &m.name {
+                        obj["name"] = serde_json::Value::String(name.clone());
+                    }
+                    obj
+                } else if !m.tool_calls.is_empty() {
+                    let calls: Vec<serde_json::Value> = m
+                        .tool_calls
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, tc)| {
+                            let id = tc.id.clone().unwrap_or_else(|| format!("call_{}", idx + 1));
+                            serde_json::json!({
+                                "id": id,
+                                "type": "function",
+                                "function": {
+                                    "name": tc.name,
+                                    "arguments": tc.arguments,
+                                }
+                            })
+                        })
+                        .collect();
+                    let content = if m.content.is_empty() {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::Value::String(m.content.clone())
+                    };
+                    serde_json::json!({
+                        "role": m.role,
+                        "content": content,
+                        "tool_calls": calls,
+                    })
+                } else {
+                    serde_json::json!({
+                        "role": m.role,
+                        "content": m.content,
+                    })
+                }
+            })
+            .collect()
+    }
+
     pub fn build_chat_payload(&self, req: &GenerateRequest) -> serde_json::Value {
-        let messages = Self::chat_messages(req);
+        let messages = Self::serialize_messages(&Self::chat_messages(req));
         let mut payload = serde_json::json!({
             "model": self.model,
             "messages": messages,
@@ -111,6 +164,27 @@ impl OpenAiCompatEngine {
             "max_tokens": req.decoding.max_tokens,
         });
         if let Some(obj) = payload.as_object_mut() {
+            if !req.tools.is_empty() {
+                let tools_json: Vec<serde_json::Value> = req
+                    .tools
+                    .iter()
+                    .map(|t| {
+                        serde_json::json!({
+                            "type": "function",
+                            "function": {
+                                "name": t.name,
+                                "description": t.description,
+                                "parameters": t.parameters,
+                            }
+                        })
+                    })
+                    .collect();
+                obj.insert("tools".to_string(), serde_json::Value::Array(tools_json));
+                obj.insert(
+                    "tool_choice".to_string(),
+                    serde_json::Value::String("auto".to_string()),
+                );
+            }
             if let Some(seed) = req.seed {
                 obj.insert(
                     "seed".to_string(),
@@ -182,7 +256,9 @@ fn parse_tool_calls(message: &serde_json::Value) -> Result<Vec<ToolCallRecord>> 
             }
             _ => String::new(),
         };
+        let id = call.get("id").and_then(|v| v.as_str()).map(str::to_string);
         tool_calls.push(ToolCallRecord {
+            id,
             name: name.to_string(),
             arguments,
         });
@@ -304,15 +380,10 @@ mod tests {
             prompt: "What is 2+2?".to_string(),
             system_prompt: Some("Answer directly.".to_string()),
             messages: vec![
-                ChatMessage {
-                    role: "user".to_string(),
-                    content: "Hi".to_string(),
-                },
-                ChatMessage {
-                    role: "assistant".to_string(),
-                    content: "Hello!".to_string(),
-                },
+                ChatMessage::new("user", "Hi"),
+                ChatMessage::new("assistant", "Hello!"),
             ],
+            tools: vec![],
             constraints: Default::default(),
             sandbox: None,
             metadata: serde_json::Value::Null,
@@ -499,5 +570,42 @@ mod tests {
         assert!(resp.mean_logprob.is_none());
         assert!(resp.token_ids.is_none());
         assert!(resp.token_logprobs.is_none());
+    }
+
+    #[test]
+    fn build_chat_payload_includes_tools_and_preserves_tool_turns() {
+        let engine = OpenAiCompatEngine::new("http://127.0.0.1:8080/v1", "qwen", None, 30);
+        let mut task = sample_task();
+        task.tools = vec![crate::types::ToolDefinition {
+            name: "lookup".into(),
+            description: "Lookup a key".into(),
+            parameters: serde_json::json!({"type": "object", "properties": {"key": {"type": "string"}}}),
+            mock_result: None,
+            exec_cmd: None,
+        }];
+        task.messages = vec![
+            ChatMessage::new("user", "Find foo"),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![ToolCallRecord {
+                    id: Some("call_42".into()),
+                    name: "lookup".into(),
+                    arguments: r#"{"key":"foo"}"#.into(),
+                }],
+            ),
+            ChatMessage::tool_result("call_42", "lookup", r#"{"value":"bar"}"#),
+        ];
+        let req = GenerateRequest::from_task(&task, &InferenceConfig::default(), 0, true);
+        let payload = engine.build_chat_payload(&req);
+        assert_eq!(payload["tool_choice"], "auto");
+        assert_eq!(payload["tools"][0]["type"], "function");
+        assert_eq!(payload["tools"][0]["function"]["name"], "lookup");
+        let msgs = payload["messages"].as_array().unwrap();
+        // system + user + assistant(tool_calls) + tool (must NOT append req.prompt again!)
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[2]["tool_calls"][0]["id"], "call_42");
+        assert!(msgs[2]["content"].is_null());
+        assert_eq!(msgs[3]["role"], "tool");
+        assert_eq!(msgs[3]["tool_call_id"], "call_42");
     }
 }

@@ -16,7 +16,7 @@ use crate::curation::{
 };
 use crate::gate::{GateDecision, RetentionGate};
 use crate::hardware::HardwareProfile;
-use crate::inference::{GenerateRequest, InferenceEngine, LoraCapability};
+use crate::inference::{run_task_rollout, DefaultToolExecutor, InferenceEngine, LoraCapability};
 use crate::ledger::{GenerationLedger, GenerationStatus, LedgerEntry};
 use crate::setup::RuntimeManager;
 use crate::types::{
@@ -100,13 +100,13 @@ pub fn evaluate_suite(
         .flat_map(|task| (0..cfg.inference.eval_samples).map(move |sample_idx| (task, sample_idx)))
         .collect();
 
+    let executor = DefaultToolExecutor::default();
     run_parallel(
         &pairs,
         cfg.inference.concurrency,
         |_, &(task, sample_idx)| {
-            let req = GenerateRequest::from_task(task, &cfg.inference, sample_idx, true);
-            let resp = engine.generate(&req)?;
-            let rollout = resp.into_rollout(&task.id, &task.prompt);
+            let rollout =
+                run_task_rollout(task, &cfg.inference, sample_idx, true, engine, &executor)?;
             Ok(verifier.verify(task, &rollout))
         },
     )
@@ -121,6 +121,7 @@ pub fn collect_train_groups(
     engine: &dyn InferenceEngine,
     verifier: &dyn VerifierPipeline,
 ) -> Result<Vec<RolloutGroup>> {
+    let executor = DefaultToolExecutor::default();
     run_parallel(tasks, cfg.inference.concurrency, |_, task| {
         let mut samples = Vec::new();
         let mut reports = Vec::new();
@@ -129,10 +130,9 @@ pub fn collect_train_groups(
 
         for _ in 0..max_attempts {
             for _ in 0..cfg.inference.samples_per_task {
-                let req = GenerateRequest::from_task(task, &cfg.inference, sample_idx, false);
+                let rollout =
+                    run_task_rollout(task, &cfg.inference, sample_idx, false, engine, &executor)?;
                 sample_idx += 1;
-                let resp = engine.generate(&req)?;
-                let rollout = resp.into_rollout(&task.id, &task.prompt);
                 let report = verifier.verify(task, &rollout);
                 reports.push(report.clone());
                 samples.push((rollout, report));
@@ -566,7 +566,7 @@ mod tests {
             self.normal.health_check()
         }
 
-        fn generate(&self, req: &GenerateRequest) -> Result<GenerateResponse> {
+        fn generate(&self, req: &crate::inference::GenerateRequest) -> Result<GenerateResponse> {
             if *self.use_regressed.lock().unwrap_or_else(|e| e.into_inner()) {
                 self.regressed.generate(req)
             } else {
@@ -591,6 +591,7 @@ mod tests {
             prompt: format!("Return JSON for {id}"),
             system_prompt: None,
             messages: Vec::new(),
+            tools: Vec::new(),
             constraints: Default::default(),
             sandbox: None,
             metadata: serde_json::Value::Null,

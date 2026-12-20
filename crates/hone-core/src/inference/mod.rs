@@ -7,6 +7,7 @@ use crate::config::{DecodingParams, HoneConfig, InferenceBackendKind, InferenceC
 use crate::hardware::HardwareProfile;
 use crate::types::{
     estimate_tokens, split_think_and_answer, ChatMessage, Rollout, Task, ToolCallRecord,
+    ToolDefinition,
 };
 
 pub mod exllamav3;
@@ -15,6 +16,7 @@ pub mod mock;
 pub mod openai_compat;
 pub mod profiles_gguf;
 pub mod profiles_platform;
+pub mod tool_loop;
 
 pub use exllamav3::ExllamaV3Profile;
 pub use managed::{resolve_gguf_lora, ManagedServerEngine, ServerLaunchSpec, ServerProfile};
@@ -22,6 +24,7 @@ pub use mock::MockInferenceEngine;
 pub use openai_compat::OpenAiCompatEngine;
 pub use profiles_gguf::{AvalonProfile, LlamaCppProfile, StrataProfile};
 pub use profiles_platform::{BasaltProfile, HalogenProfile, MlxProfile, OllamaEngine};
+pub use tool_loop::{run_task_rollout, DefaultToolExecutor, ToolExecutor};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -39,6 +42,7 @@ pub struct GenerateRequest {
     pub prompt: String,
     pub system_prompt: Option<String>,
     pub messages: Vec<ChatMessage>,
+    pub tools: Vec<ToolDefinition>,
     pub decoding: DecodingParams,
     pub sample_idx: usize,
     pub seed: Option<u64>,
@@ -52,6 +56,7 @@ impl GenerateRequest {
             prompt: task.prompt.clone(),
             system_prompt: task.system_prompt.clone(),
             messages: task.messages.clone(),
+            tools: task.tools.clone(),
             decoding: cfg.decoding_for(is_eval),
             sample_idx,
             seed: None,
@@ -82,6 +87,8 @@ impl GenerateResponse {
             think_text,
             answer_text,
             tool_calls: self.tool_calls,
+            turns: 1,
+            transcript: Vec::new(),
             think_tokens,
             answer_tokens,
             mean_logprob: self.mean_logprob,
@@ -173,6 +180,7 @@ mod tests {
             prompt: "Solve 2+2".to_string(),
             system_prompt: Some("Be concise".to_string()),
             messages: vec![],
+            tools: vec![],
             constraints: Default::default(),
             sandbox: None,
             metadata: serde_json::Value::Null,
