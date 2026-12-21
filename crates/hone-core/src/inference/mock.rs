@@ -141,6 +141,34 @@ impl InferenceEngine for MockInferenceEngine {
     }
 
     fn generate(&self, req: &GenerateRequest) -> Result<GenerateResponse> {
+        if req
+            .prompt
+            .to_ascii_lowercase()
+            .contains("propose one novel")
+        {
+            let lower = req.prompt.to_ascii_lowercase();
+            let id = &req.task_id;
+            let body = if lower.contains("domain reasoning") {
+                format!(
+                    r#"{{"prompt":"Compute the value for {id} and wrap it in <answer>...</answer>.","expected_answer":"42"}}"#
+                )
+            } else if lower.contains("domain code") {
+                format!(
+                    r#"{{"prompt":"Write a Python function solve() returning 42 (variant {id}).","test_code":"assert solve() == 42"}}"#
+                )
+            } else {
+                format!(
+                    r#"{{"prompt":"Return a JSON object with status and answer fields (variant {id}).","required_keys":["status","answer"]}}"#
+                )
+            };
+            return Ok(GenerateResponse {
+                raw_output: format!("<think>design task</think>\n{body}"),
+                tool_calls: Vec::new(),
+                mean_logprob: Some(-0.1),
+                token_ids: Some(vec![1, 2, 3]),
+                token_logprobs: Some(vec![-0.1, -0.1, -0.1]),
+            });
+        }
         let good = self.should_succeed(req);
         let (mut raw_output, mut tool_calls) = Self::synthesize_output(&req.prompt, good);
 
