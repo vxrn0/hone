@@ -15,10 +15,12 @@ use crate::curation::{
     DEFAULT_REPLAY_MAX_ENTRIES,
 };
 use crate::curriculum::{CurriculumTracker, CURRICULUM_FILENAME};
+use crate::dataset::write_tasks_jsonl;
 use crate::gate::{GateDecision, RetentionGate};
 use crate::hardware::HardwareProfile;
 use crate::inference::{run_task_rollout, DefaultToolExecutor, InferenceEngine, LoraCapability};
 use crate::ledger::{GenerationLedger, GenerationStatus, LedgerEntry};
+use crate::proposer::{propose_tasks, ProposeRequest};
 use crate::setup::RuntimeManager;
 use crate::types::{
     aggregate_reports, load_tasks_jsonl, AggregatedMetrics, ChatMessage, Rollout, Task,
@@ -450,11 +452,33 @@ impl<'a> Orchestrator<'a> {
 
     /// Runs one end-to-end self-improvement generation step (rollout -> curate -> train -> gate).
     pub fn run_step(&self, max_train_tasks: Option<usize>) -> Result<StepSummary> {
-        let train_tasks = load_tasks_jsonl(&self.cfg.data.train_tasks)?;
+        let mut train_tasks = load_tasks_jsonl(&self.cfg.data.train_tasks)?;
         let eval_tasks = load_tasks_jsonl(&self.cfg.data.eval_tasks)?;
         let baseline_reports = self.ensure_baseline(&eval_tasks)?;
 
         let gen_id = self.ledger.next_generation_id()?;
+        if self.cfg.data.propose_per_step > 0 {
+            let domain = train_tasks.first().map(|t| t.domain).unwrap_or_default();
+            let proposed = propose_tasks(
+                &ProposeRequest {
+                    count: self.cfg.data.propose_per_step,
+                    domain,
+                    seed_tasks: &train_tasks,
+                    existing_train: &train_tasks,
+                    existing_eval: &eval_tasks,
+                    generation: gen_id,
+                    verify_samples: self.cfg.inference.samples_per_task.min(2),
+                    filter_frontier: true,
+                },
+                &self.cfg.inference,
+                self.engine,
+                self.verifier,
+            )?;
+            if !proposed.tasks.is_empty() {
+                write_tasks_jsonl(&self.cfg.data.train_tasks, &proposed.tasks, true)?;
+                train_tasks.extend(proposed.tasks);
+            }
+        }
         let prev_active = self.ledger.read_active()?;
         let prev_adapter = prev_active
             .as_ref()

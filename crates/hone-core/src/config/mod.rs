@@ -148,6 +148,8 @@ pub struct DataConfig {
     pub replay_buffer_path: PathBuf,
     #[serde(default = "default_replay_ratio")]
     pub replay_ratio: f64,
+    #[serde(default)]
+    pub propose_per_step: usize,
 }
 
 impl Default for DataConfig {
@@ -157,6 +159,7 @@ impl Default for DataConfig {
             eval_tasks: default_eval_tasks(),
             replay_buffer_path: default_replay_path(),
             replay_ratio: default_replay_ratio(),
+            propose_per_step: 0,
         }
     }
 }

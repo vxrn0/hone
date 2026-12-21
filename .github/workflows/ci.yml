@@ -50,6 +50,7 @@ jobs:
           cargo run -p hone-cli -- setup --config "$TMP_DIR/hone.yaml" --dry-run
           cargo run -p hone-cli -- doctor --config "$TMP_DIR/hone.yaml"
           cargo run -p hone-cli -- step --config "$TMP_DIR/hone.yaml"
+          cargo run -p hone-cli -- propose --config "$TMP_DIR/hone.yaml" --count 2 --domain strict_if --no-filter
           cargo run -p hone-cli -- ledger --config "$TMP_DIR/hone.yaml"
           printf '%s\n' '{"items":[{"task_id":"train_json_1","prompt":"Return JSON","completion":"<think>ok</think>{\"status\":\"ok\",\"answer\":\"42\"}"}]}' \
             | cargo run -p hone-cli -- __score --config "$TMP_DIR/hone.yaml"

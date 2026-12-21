@@ -17,6 +17,7 @@ use hone_core::hardware::detect_hardware;
 use hone_core::inference::build_inference_engine;
 use hone_core::ledger::GenerationLedger;
 use hone_core::orchestrator::{Orchestrator, StepSummary};
+use hone_core::proposer::{propose_tasks, ProposeRequest};
 use hone_core::setup::{build_setup_plan, execute_setup_plan};
 use hone_core::tiering::plan_memory_tiers;
 use hone_core::types::{
@@ -112,6 +113,25 @@ enum Commands {
     Dataset {
         #[command(subcommand)]
         action: DatasetAction,
+    },
+    /// Generate novel verifiable self-play tasks using the active model
+    Propose {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long, default_value_t = 4)]
+        count: usize,
+        #[arg(long)]
+        domain: Option<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long, default_value_t = 2)]
+        verify_samples: usize,
+        #[arg(long)]
+        no_filter: bool,
+        #[arg(long)]
+        overwrite: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// Score completions from stdin JSON using configured verifiers
     #[command(name = "__score", hide = true)]
@@ -209,6 +229,25 @@ fn main() -> Result<()> {
             DatasetAction::List => cmd_dataset_list(),
             DatasetAction::Pull(args) => cmd_dataset_pull(*args),
         },
+        Commands::Propose {
+            config,
+            count,
+            domain,
+            out,
+            verify_samples,
+            no_filter,
+            overwrite,
+            json,
+        } => cmd_propose(
+            config.as_deref(),
+            count,
+            domain.as_deref(),
+            out,
+            verify_samples,
+            no_filter,
+            overwrite,
+            json,
+        ),
         Commands::Score { config } => cmd_score(config.as_deref()),
     }
 }
@@ -609,6 +648,86 @@ fn cmd_dataset_pull(args: DatasetPullArgs) -> Result<()> {
         if let Some(ep) = &summary.eval_path {
             println!("  eval:  {} task(s) -> {}", summary.eval_count, ep);
         }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_propose(
+    config: Option<&Path>,
+    count: usize,
+    domain: Option<&str>,
+    out: Option<PathBuf>,
+    verify_samples: usize,
+    no_filter: bool,
+    overwrite: bool,
+    json_out: bool,
+) -> Result<()> {
+    let (cfg, _) = load_config(config)?;
+    let hw = detect_hardware();
+    let ledger = GenerationLedger::open(&cfg.work_dir)?;
+    let active_adapter = ledger.read_active()?.and_then(|a| a.adapter_path);
+    let generation = ledger.next_generation_id()?;
+    let engine = build_inference_engine(&cfg, &hw, active_adapter)?;
+    let verifier = build_verifier_pipeline(&cfg.verifiers);
+
+    let existing_train = if cfg.data.train_tasks.is_file() {
+        load_tasks_jsonl(&cfg.data.train_tasks)?
+    } else {
+        Vec::new()
+    };
+    let existing_eval = if cfg.data.eval_tasks.is_file() {
+        load_tasks_jsonl(&cfg.data.eval_tasks)?
+    } else {
+        Vec::new()
+    };
+    let resolved_domain = match domain {
+        Some(raw) => parse_domain_arg(raw)?,
+        None => existing_train.first().map(|t| t.domain).unwrap_or_default(),
+    };
+
+    let result = propose_tasks(
+        &ProposeRequest {
+            count,
+            domain: resolved_domain,
+            seed_tasks: &existing_train,
+            existing_train: &existing_train,
+            existing_eval: &existing_eval,
+            generation,
+            verify_samples,
+            filter_frontier: !no_filter,
+        },
+        &cfg.inference,
+        engine.as_ref(),
+        &verifier,
+    )?;
+
+    let out_path = out.unwrap_or_else(|| cfg.data.train_tasks.clone());
+    if !result.tasks.is_empty() || overwrite {
+        write_dataset_jsonl(&out_path, &result.tasks, !overwrite)?;
+    }
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "domain": resolved_domain,
+                "out_path": out_path.display().to_string(),
+                "stats": result.stats,
+                "tasks": result.tasks,
+            }))?
+        );
+    } else {
+        println!(
+            "Proposed {}/{} task(s) (attempted={}, invalid={}, duplicate={}, off_frontier={}) -> {}",
+            result.stats.accepted,
+            count,
+            result.stats.attempted,
+            result.stats.dropped_invalid,
+            result.stats.dropped_duplicate,
+            result.stats.dropped_frontier,
+            out_path.display()
+        );
     }
     Ok(())
 }
