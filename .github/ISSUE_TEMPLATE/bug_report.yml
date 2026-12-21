@@ -1,0 +1,88 @@
+name: Bug Report
+description: Report a bug, crash, or backend compatibility issue in Hone
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping test Hone! Please redact any API keys or tokens before submitting.
+
+  - type: input
+    id: version
+    attributes:
+      label: Hone version / commit
+      placeholder: e.g. v0.1.0-beta.1 or main @ 638e5ed
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: OS, hardware & GPU/VRAM
+      placeholder: e.g. Ubuntu 24.04 x86_64, RTX 4090 24GB, 64GB RAM
+    validations:
+      required: true
+
+  - type: dropdown
+    id: inference
+    attributes:
+      label: Inference backend
+      options:
+        - mock
+        - auto
+        - llama_cpp
+        - strata
+        - avalon
+        - exllamav3 (tabbyAPI)
+        - basalt
+        - halogen
+        - mlx
+        - ollama
+        - openai / api
+        - N/A
+    validations:
+      required: true
+
+  - type: dropdown
+    id: trainer
+    attributes:
+      label: Trainer backend
+      options:
+        - mock
+        - auto
+        - soup
+        - unsloth
+        - lorasmith
+        - mlx_lm_lora
+        - oumi
+        - verl
+        - external
+        - N/A
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Exact commands and minimal config snippet (`hone.yaml` / `hone.toml`).
+      placeholder: |
+        1. hone init ...
+        2. hone setup ...
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. actual behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `hone doctor` / logs
+      description: Paste relevant output (redact secrets).
+      render: text

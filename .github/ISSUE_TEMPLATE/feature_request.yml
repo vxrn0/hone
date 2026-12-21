@@ -1,0 +1,25 @@
+name: Feature Request
+description: Propose a new feature, verifier, inference engine, or trainer backend
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to do with Hone that isn't possible or is awkward today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How should this work (CLI flags, config fields, verifier/backend behavior)?
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered / references
+      description: Links to upstream docs, papers, or competing tools if relevant.
