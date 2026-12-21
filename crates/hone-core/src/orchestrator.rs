@@ -21,8 +21,8 @@ use crate::inference::{run_task_rollout, DefaultToolExecutor, InferenceEngine, L
 use crate::ledger::{GenerationLedger, GenerationStatus, LedgerEntry};
 use crate::setup::RuntimeManager;
 use crate::types::{
-    aggregate_reports, load_tasks_jsonl, AggregatedMetrics, Rollout, Task, VerificationReport,
-    VerifierPipeline,
+    aggregate_reports, load_tasks_jsonl, AggregatedMetrics, ChatMessage, Rollout, Task,
+    VerificationReport, VerifierPipeline,
 };
 
 #[derive(Debug, Clone)]
@@ -115,7 +115,109 @@ pub fn evaluate_suite(
 
 pub type RolloutGroup = (Task, Vec<(Rollout, VerificationReport)>);
 
-/// Collects rollout groups per task with algorithm-aware dynamic resampling.
+/// Formats failing verifier outcomes into concise critique text for System 2 reflection.
+pub fn format_verifier_feedback(report: &VerificationReport) -> String {
+    let mut lines = Vec::new();
+    for outcome in &report.outcomes {
+        if !outcome.passed {
+            let detail = outcome.details.trim();
+            if detail.is_empty() {
+                lines.push(format!("- {}: failed", outcome.name));
+            } else {
+                lines.push(format!("- {}: {}", outcome.name, detail));
+            }
+        }
+    }
+    if lines.is_empty() {
+        format!(
+            "Verification failed (reward={:.3}). Fix any issues and return the complete solution directly.",
+            report.overall_reward
+        )
+    } else {
+        format!(
+            "Verification failed:\n{}\nFix these issues and return the complete corrected solution directly.",
+            lines.join("\n")
+        )
+    }
+}
+
+/// Runs a training rollout with optional System 2 verifier-guided reflection.
+/// When a reflected attempt wins, its draft/feedback transcript is stripped so
+/// curation distills the verified solution into a single System 1 pass.
+pub fn run_rollout_with_reflection(
+    task: &Task,
+    cfg: &HoneConfig,
+    sample_idx: usize,
+    engine: &dyn InferenceEngine,
+    verifier: &dyn VerifierPipeline,
+    executor: &DefaultToolExecutor,
+) -> Result<(Rollout, VerificationReport)> {
+    let mut best_rollout =
+        run_task_rollout(task, &cfg.inference, sample_idx, false, engine, executor)?;
+    let mut best_report = verifier.verify(task, &best_rollout);
+    if best_report.hard_pass || cfg.inference.reflection_rounds == 0 {
+        return Ok((best_rollout, best_report));
+    }
+
+    let mut reflected_messages = task.messages.clone();
+    let needs_user_prompt = reflected_messages
+        .last()
+        .is_none_or(|m| m.role != "user" || m.content.trim() != task.prompt.trim());
+    if needs_user_prompt {
+        reflected_messages.push(ChatMessage::new("user", task.prompt.clone()));
+    }
+
+    let mut prev_rollout = best_rollout.clone();
+    let mut prev_report = best_report.clone();
+    let mut best_from_reflection = false;
+
+    for round in 1..=cfg.inference.reflection_rounds {
+        reflected_messages.push(ChatMessage::new("assistant", prev_rollout.raw_output));
+        let feedback = format_verifier_feedback(&prev_report);
+        reflected_messages.push(ChatMessage::new("user", feedback.clone()));
+
+        let mut reflected_task = task.clone();
+        reflected_task.messages = reflected_messages.clone();
+        // Match the trailing feedback message so OpenAI-compatible clients do not append a duplicate user turn.
+        reflected_task.prompt = feedback;
+
+        let candidate_rollout = run_task_rollout(
+            &reflected_task,
+            &cfg.inference,
+            sample_idx.saturating_add(round * 1024),
+            false,
+            engine,
+            executor,
+        )?;
+        let candidate_report = verifier.verify(task, &candidate_rollout);
+
+        let improves = (candidate_report.hard_pass && !best_report.hard_pass)
+            || (candidate_report.hard_pass == best_report.hard_pass
+                && candidate_report.overall_reward > best_report.overall_reward + 1e-6);
+        if improves {
+            best_rollout = candidate_rollout.clone();
+            best_report = candidate_report.clone();
+            best_from_reflection = true;
+        }
+        if best_report.hard_pass {
+            break;
+        }
+        prev_rollout = candidate_rollout;
+        prev_report = candidate_report;
+    }
+
+    if best_from_reflection {
+        // Distill System 2 -> System 1: drop critique/draft history so training conditions on clean task.messages.
+        best_rollout.task_id = task.id.clone();
+        best_rollout.prompt = task.prompt.clone();
+        best_rollout.transcript.clear();
+    }
+
+    Ok((best_rollout, best_report))
+}
+
+/// Collects rollout groups per task with algorithm-aware dynamic resampling
+/// and optional System 2 -> System 1 reflection distillation.
 pub fn collect_train_groups(
     cfg: &HoneConfig,
     tasks: &[Task],
@@ -131,10 +233,10 @@ pub fn collect_train_groups(
 
         for _ in 0..max_attempts {
             for _ in 0..cfg.inference.samples_per_task {
-                let rollout =
-                    run_task_rollout(task, &cfg.inference, sample_idx, false, engine, &executor)?;
+                let (rollout, report) = run_rollout_with_reflection(
+                    task, cfg, sample_idx, engine, verifier, &executor,
+                )?;
                 sample_idx += 1;
-                let report = verifier.verify(task, &rollout);
                 reports.push(report.clone());
                 samples.push((rollout, report));
             }
@@ -758,6 +860,63 @@ mod tests {
             job.checkpoint_path,
             Some(PathBuf::from("models/hf-checkpoint"))
         );
+    }
+
+    #[test]
+    fn reflection_distills_verified_fix_without_leaking_critique_transcript() {
+        struct ReflectOnceEngine;
+
+        impl InferenceEngine for ReflectOnceEngine {
+            fn name(&self) -> &str {
+                "reflect_once"
+            }
+
+            fn lora_capability(&self) -> LoraCapability {
+                LoraCapability::None
+            }
+
+            fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+
+            fn generate(
+                &self,
+                req: &crate::inference::GenerateRequest,
+            ) -> Result<GenerateResponse> {
+                let saw_feedback = req
+                    .messages
+                    .iter()
+                    .any(|m| m.role == "user" && m.content.contains("Verification failed"));
+                let raw_output = if saw_feedback {
+                    "<think>fixed</think>{\"ok\":true}".to_string()
+                } else {
+                    "<think>oops</think>not json".to_string()
+                };
+                Ok(GenerateResponse {
+                    raw_output,
+                    tool_calls: Vec::new(),
+                    mean_logprob: None,
+                    token_ids: None,
+                    token_logprobs: None,
+                })
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let mut cfg = test_config(dir.path());
+        cfg.inference.reflection_rounds = 1;
+        let task = make_task("refl_1");
+        let engine = ReflectOnceEngine;
+        let verifier = StubJsonVerifier;
+        let executor = DefaultToolExecutor::default();
+
+        let (rollout, report) =
+            run_rollout_with_reflection(&task, &cfg, 0, &engine, &verifier, &executor).unwrap();
+        assert!(report.hard_pass);
+        assert_eq!(rollout.task_id, "refl_1");
+        assert_eq!(rollout.prompt, task.prompt);
+        assert!(rollout.transcript.is_empty());
+        assert!(rollout.raw_output.contains("{\"ok\":true}"));
     }
 
     #[test]
