@@ -67,7 +67,7 @@ jobs:
           STAGE="hone-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir -p "$STAGE"
           cp "target/${{ matrix.target }}/release/hone" "$STAGE/"
-          cp README.md LICENSE.md "$STAGE/"
+          cp README.md LICENSE.md CHANGELOG.md "$STAGE/"
           tar -czf "${STAGE}.tar.gz" "$STAGE"
 
       - name: Upload archive
