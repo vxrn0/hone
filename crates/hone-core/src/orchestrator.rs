@@ -14,6 +14,7 @@ use crate::curation::{
     curate_batch_v2, needs_dynamic_resample, write_batch_v2_atomic, CurationResult, ReplayBuffer,
     DEFAULT_REPLAY_MAX_ENTRIES,
 };
+use crate::curriculum::{CurriculumTracker, CURRICULUM_FILENAME};
 use crate::gate::{GateDecision, RetentionGate};
 use crate::hardware::HardwareProfile;
 use crate::inference::{run_task_rollout, DefaultToolExecutor, InferenceEngine, LoraCapability};
@@ -364,8 +365,12 @@ impl<'a> Orchestrator<'a> {
         let retention_path = gen_dir.join("retention_report.json");
         let eval_path = gen_dir.join("eval_reports.json");
 
-        let selected_tasks = select_task_batch(&train_tasks, gen_id, max_train_tasks);
+        let curriculum_path = self.cfg.work_dir.join(CURRICULUM_FILENAME);
+        let mut curriculum = CurriculumTracker::load(&curriculum_path)?;
+        let selected_tasks = curriculum.select_batch(&train_tasks, gen_id, max_train_tasks);
         let groups = collect_train_groups(self.cfg, &selected_tasks, self.engine, self.verifier)?;
+        curriculum.record_groups(gen_id, &groups);
+        curriculum.save_atomic(&curriculum_path)?;
 
         let replay_pool = ReplayBuffer::load(&self.cfg.data.replay_buffer_path)?;
         let curation = curate_batch_v2(

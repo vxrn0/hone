@@ -1,5 +1,6 @@
 pub mod config;
 pub mod curation;
+pub mod curriculum;
 pub mod dataset;
 pub mod doctor;
 pub mod gate;
