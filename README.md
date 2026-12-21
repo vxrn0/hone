@@ -45,9 +45,18 @@ flowchart TD
 
 | RSI failure mode | How Hone handles it |
 | --- | --- |
-| Reward hacking / judge drift | Deterministic verifiers (`code_sandbox`, `strict_if`, `answer_match`, `loop_budget`) |
+| Reward hacking / judge drift | Deterministic verifiers (`code_sandbox`, `strict_if`, `answer_match`, `loop_budget`, `tool_use`) |
 | Collapse & catastrophic forgetting | Filters empty/zero-variance groups, resamples dynamically, mixes past wins from a replay buffer |
+| Static task ceiling & blind scheduling | Adaptive frontier curriculum (`.hone/curriculum.jsonl`) + self-play task proposer (`hone propose`, `data.propose_per_step`) with eval-leakage guard |
+| Test-time compute left on the table | Optional System 2 → System 1 reflection distillation (`inference.reflection_rounds`) verified against single-pass greedy eval |
 | Compounding regressions | Greedy eval (`temp = 0.0`), per-task diff gate, atomic JSONL lineage, and automatic rollback |
+
+## Roadmap (`v0.2.0`)
+
+After stabilizing `v0.1.0`:
+- Native Rust `hone-harness` (two-level `Propose–Probe–Compose` recursion inspired by Harness²)
+- Transfer-gated Skill Library / Episodic Memory
+- Asynchronous rare RLHF (`review_queue.jsonl` → periodic DPO/ORPO tie-breaking)
 
 ## Architecture
 

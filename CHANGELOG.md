@@ -7,7 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-beta.2] - 2026-12-21
+
 ### Added
+- **Adaptive frontier curriculum** (`CurriculumTracker` in `.hone/curriculum.jsonl`): prioritizes unseen tasks first, then tasks near the model's capability frontier (pass rate near `0.5`) with bounded staleness revisit bonuses.
+- **System 2 → System 1 reflection distillation** (`inference.reflection_rounds`): feeds deterministic verifier failures back during training rollouts and strips draft/feedback turns from the winning sample so curation trains single-pass System 1 generation. Eval remains greedy with no reflection.
+- **Self-play task proposer** (`hone propose` and `data.propose_per_step`): generates novel verifiable tasks (`strict_if`, `reasoning`, `code`) seeded from `train_tasks`, deduplicates against train and eval sets (preventing eval leakage), and optionally filters for frontier solvability.
 - `install.sh` installer script for prebuilt Linux and macOS binaries with SHA-256 verification.
 - Automated provisioning for `llama-server`, `basalt`, `avalon`, and `tabbyAPI` in `hone setup`.
 - `hone dataset list` and `hone dataset pull` for importing presets and HuggingFace datasets.
@@ -15,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ToolUseVerifier` (`tool_use`) and preservation of tool-call transcripts during curation.
 
 ### Changed
-- Updated `README.md`, `docs/backends.md`, `docs/config.md`, and `docs/verifiers.md` to document installation, zero-touch setup, dataset pull, and multi-turn `tool_use`.
+- Updated `README.md`, `docs/backends.md`, `docs/config.md`, and `docs/verifiers.md` to document installation, zero-touch setup, dataset pull, multi-turn `tool_use`, and core RSI features.
 
 ## [0.1.0-beta.1] - 2026-12-20
 
@@ -34,5 +39,6 @@ Initial beta pre-release of Hone.
 ### Notes
 - Verified in CI using `--mock` workflows; real-hardware backend coverage is still in progress during the beta period.
 
-[Unreleased]: https://github.com/vxrn0/hone/compare/v0.1.0-beta.1...HEAD
+[Unreleased]: https://github.com/vxrn0/hone/compare/v0.1.0-beta.2...HEAD
+[0.1.0-beta.2]: https://github.com/vxrn0/hone/compare/v0.1.0-beta.1...v0.1.0-beta.2
 [0.1.0-beta.1]: https://github.com/vxrn0/hone/releases/tag/v0.1.0-beta.1
