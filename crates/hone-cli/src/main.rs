@@ -551,6 +551,10 @@ fn cmd_rollback(generation: u64, config: Option<&Path>, reason: &str) -> Result<
             .as_ref()
             .map_or_else(|| "none".to_string(), |p| p.display().to_string())
     );
+    println!(
+        "Note: active ledger pointer updated in {}; restart any external inference server so it reloads the rolled-back adapter.",
+        cfg.work_dir.join("active.toml").display()
+    );
     Ok(())
 }
 

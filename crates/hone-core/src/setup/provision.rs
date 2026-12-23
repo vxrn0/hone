@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 
 use crate::hardware::AcceleratorKind;
@@ -50,6 +51,59 @@ pub enum SetupAction {
 pub struct GithubAsset {
     pub name: String,
     pub browser_download_url: String,
+    #[serde(default)]
+    pub digest: Option<String>,
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn verify_reader_sha256<R: io::Read>(
+    asset_name: &str,
+    expected_digest: Option<&str>,
+    reader: &mut R,
+) -> Result<()> {
+    let Some(expected) = expected_digest.and_then(|d| d.trim().strip_prefix("sha256:")) else {
+        return Ok(());
+    };
+    let expected_lower = expected.trim().to_ascii_lowercase();
+    if expected_lower.is_empty() {
+        return Ok(());
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .with_context(|| format!("failed to hash downloaded asset {asset_name}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual_lower = hex_encode(&hasher.finalize());
+    if actual_lower != expected_lower {
+        bail!(
+            "SHA-256 mismatch for downloaded asset '{asset_name}': expected {expected_lower}, got {actual_lower}"
+        );
+    }
+    Ok(())
+}
+
+fn verify_file_sha256(asset_name: &str, expected_digest: Option<&str>, path: &Path) -> Result<()> {
+    let mut file = fs::File::open(path).with_context(|| {
+        format!(
+            "failed to reopen {} for SHA-256 verification",
+            path.display()
+        )
+    })?;
+    verify_reader_sha256(asset_name, expected_digest, &mut file)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -303,6 +357,7 @@ pub fn install_github_release(
     io::copy(&mut dl_resp.body_mut().as_reader(), &mut archive_file)
         .with_context(|| format!("failed to write downloaded archive {}", asset.name))?;
     drop(archive_file);
+    verify_file_sha256(&asset.name, asset.digest.as_deref(), &archive_path)?;
 
     let extract_dir = tmp.path().join("extracted");
     fs::create_dir_all(&extract_dir)
@@ -509,6 +564,7 @@ mod tests {
         GithubAsset {
             name: name.to_string(),
             browser_download_url: format!("https://example.invalid/{name}"),
+            digest: None,
         }
     }
 
@@ -635,5 +691,20 @@ mod tests {
         .unwrap();
         let body = fs::read_to_string(&launcher).unwrap();
         assert!(body.contains("main.py"));
+    }
+
+    #[test]
+    fn verify_reader_sha256_accepts_match_and_rejects_mismatch() {
+        let data = b"hone-archive";
+        let valid = format!("sha256:{}", hex_encode(&Sha256::digest(data)));
+        assert!(verify_reader_sha256("a.tar.gz", None, &mut &data[..]).is_ok());
+        assert!(verify_reader_sha256("a.tar.gz", Some("md5:abc"), &mut &data[..]).is_ok());
+        assert!(verify_reader_sha256("a.tar.gz", Some(&valid), &mut &data[..]).is_ok());
+        assert!(verify_reader_sha256(
+            "a.tar.gz",
+            Some("sha256:0000000000000000000000000000000000000000000000000000000000000000"),
+            &mut &data[..]
+        )
+        .is_err());
     }
 }
