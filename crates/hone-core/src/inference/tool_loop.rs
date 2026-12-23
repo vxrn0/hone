@@ -1,5 +1,6 @@
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -15,6 +16,27 @@ use crate::types::{
 pub const DEFAULT_MAX_TURNS: usize = 6;
 pub const DEFAULT_MAX_TOTAL_TOOL_CALLS: usize = 16;
 const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_TOOL_PIPE_BYTES: usize = 256 * 1024;
+
+fn spawn_bounded_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    limit: usize,
+) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while let Ok(n) = reader.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            if buf.len() < limit {
+                let take = (limit - buf.len()).min(n);
+                buf.extend_from_slice(&chunk[..take]);
+            }
+        }
+        buf
+    })
+}
 
 /// Executes tool calls requested by the model during multi-turn `tool_use` rollouts.
 pub trait ToolExecutor: Send + Sync {
@@ -64,27 +86,47 @@ impl DefaultToolExecutor {
             let _ = stdin.write_all(call.arguments.as_bytes());
         }
 
+        let stdout_handle = child
+            .stdout
+            .take()
+            .map(|s| spawn_bounded_reader(s, MAX_TOOL_PIPE_BYTES));
+        let stderr_handle = child
+            .stderr
+            .take()
+            .map(|s| spawn_bounded_reader(s, MAX_TOOL_PIPE_BYTES));
+
         let start = Instant::now();
-        loop {
+        let (status, timed_out) = loop {
             match child.try_wait()? {
-                Some(_) => break,
+                Some(status) => break (Some(status), false),
                 None if start.elapsed() >= self.timeout => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Ok(serde_json::json!({
-                        "error": format!("tool '{}' timed out after {}s", call.name, self.timeout.as_secs())
-                    })
-                    .to_string());
+                    break (None, true);
                 }
-                None => std::thread::sleep(Duration::from_millis(20)),
+                None => thread::sleep(Duration::from_millis(20)),
             }
+        };
+
+        let stdout_bytes = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr_bytes = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+
+        if timed_out {
+            return Ok(serde_json::json!({
+                "error": format!("tool '{}' timed out after {}s", call.name, self.timeout.as_secs())
+            })
+            .to_string());
         }
 
-        let output = child.wait_with_output()?;
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+        let status = status.expect("non-timeout exit must have status");
 
-        if output.status.success() {
+        if status.success() {
             Ok(if stdout.is_empty() {
                 "{}".to_string()
             } else {
@@ -92,7 +134,7 @@ impl DefaultToolExecutor {
             })
         } else {
             Ok(serde_json::json!({
-                "error": format!("tool '{}' exited with status {}", call.name, output.status),
+                "error": format!("tool '{}' exited with status {}", call.name, status),
                 "stdout": stdout,
                 "stderr": stderr,
             })

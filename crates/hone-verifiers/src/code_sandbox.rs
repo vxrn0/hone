@@ -556,6 +556,31 @@ fn kill_process_group(pid: u32) {
     }
 }
 
+fn configure_sandbox_env(command: &mut Command, root: &Path) {
+    command.env_clear();
+    for key in [
+        "PATH",
+        "LANG",
+        "LC_ALL",
+        "TZ",
+        "TERM",
+        "SYSTEMROOT",
+        "PATHEXT",
+        "COMSPEC",
+    ] {
+        if let Some(val) = std::env::var_os(key) {
+            command.env(key, val);
+        }
+    }
+    command
+        .env("HOME", root)
+        .env("TMPDIR", root)
+        .env("TEMP", root)
+        .env("TMP", root)
+        .env("PYTHONNOUSERSITE", "1")
+        .env("PYTHONDONTWRITEBYTECODE", "1");
+}
+
 fn run_command_with_deadline(root: &Path, cmd: &str, deadline: Instant) -> Result<CmdOutput> {
     let mut command = if cfg!(windows) {
         let mut c = Command::new("cmd");
@@ -566,6 +591,7 @@ fn run_command_with_deadline(root: &Path, cmd: &str, deadline: Instant) -> Resul
         c.arg("-c").arg(cmd);
         c
     };
+    configure_sandbox_env(&mut command, root);
     command
         .current_dir(root)
         .stdin(Stdio::null())
@@ -855,5 +881,26 @@ mod tests {
         assert!(!timeout_out.passed);
         assert_eq!(timeout_out.score, 0.0);
         assert_eq!(timeout_out.metrics["timed_out"], 1.0);
+    }
+
+    #[test]
+    fn sandbox_env_clears_secrets_and_isolates_home() {
+        let tmp = TempDir::new().unwrap();
+        let mut cmd = Command::new("sh");
+        cmd.env("OPENAI_API_KEY", "sk-secret");
+        configure_sandbox_env(&mut cmd, tmp.path());
+        let envs: BTreeMap<_, _> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_os_string())))
+            .collect();
+        assert!(!envs.contains_key("OPENAI_API_KEY"));
+        assert_eq!(
+            envs.get("HOME").map(|v| v.as_os_str()),
+            Some(tmp.path().as_os_str())
+        );
+        assert_eq!(
+            envs.get("PYTHONNOUSERSITE").and_then(|v| v.to_str()),
+            Some("1")
+        );
     }
 }

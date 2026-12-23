@@ -129,17 +129,29 @@ def main() -> None:
                 )
             return [float(s) for s in scores]
 
-        trainer = GRPOTrainer(
+        raw_max_comp = os.environ.get("HONE_MAX_COMPLETION_LENGTH", "").strip()
+        if raw_max_comp:
+            max_completion_len = max(1, min(int(raw_max_comp), spec["max_seq_len"]))
+        else:
+            max_completion_len = min(spec["max_seq_len"], max(512, spec["max_seq_len"] // 2))
+        grpo_params = inspect.signature(GRPOConfig.__init__).parameters
+        grpo_kwargs = dict(common_args, beta=spec["kl_beta"])
+        if "max_completion_length" in grpo_params:
+            grpo_kwargs["max_completion_length"] = max_completion_len
+        elif "max_new_tokens" in grpo_params:
+            grpo_kwargs["max_new_tokens"] = max_completion_len
+        trainer_params = inspect.signature(GRPOTrainer.__init__).parameters
+        trainer_kwargs = dict(
             model=model,
-            processing_class=tokenizer,
             reward_funcs=external_reward,
             train_dataset=dataset,
-            args=GRPOConfig(
-                **common_args,
-                beta=spec["kl_beta"],
-                max_completion_length=min(512, spec["max_seq_len"]),
-            ),
+            args=GRPOConfig(**grpo_kwargs),
         )
+        if "processing_class" in trainer_params:
+            trainer_kwargs["processing_class"] = tokenizer
+        else:
+            trainer_kwargs["tokenizer"] = tokenizer
+        trainer = GRPOTrainer(**trainer_kwargs)
     else:
         raise ValueError(f"Unsupported unsloth algorithm: {alg}")
 
