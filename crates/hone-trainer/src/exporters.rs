@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 
-use crate::protocol::{write_atomic_bytes, BatchItem, ChatMessage, PreferencePair, TrainBatch};
+use crate::protocol::{
+    write_atomic_bytes, BatchItem, ChatMessage, PreferencePair, ToolCallRecord, TrainBatch,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SftFormat {
@@ -86,23 +88,43 @@ pub fn build_prompt_messages(
     let has_leading_system = messages.first().is_some_and(|m| m.role == "system");
     if !has_leading_system {
         if let Some(sys) = system_prompt.filter(|s| !s.trim().is_empty()) {
-            out.push(ChatMessage {
-                role: "system".to_string(),
-                content: sys.to_string(),
-            });
+            out.push(ChatMessage::new("system", sys.to_string()));
         }
     }
     out.extend(messages.iter().cloned());
-    let last_matches_prompt = messages
-        .last()
-        .is_some_and(|m| m.role == "user" && m.content == prompt);
-    if !last_matches_prompt && !prompt.trim().is_empty() {
-        out.push(ChatMessage {
-            role: "user".to_string(),
-            content: prompt.to_string(),
-        });
+    let has_tool_transcript = messages
+        .iter()
+        .any(|m| m.role == "tool" || !m.tool_calls.is_empty());
+    let prompt_already_present = if has_tool_transcript {
+        messages
+            .iter()
+            .any(|m| m.role == "user" && m.content == prompt)
+    } else {
+        messages
+            .last()
+            .is_some_and(|m| m.role == "user" && m.content == prompt)
+    };
+    if !prompt_already_present && !prompt.trim().is_empty() {
+        out.push(ChatMessage::new("user", prompt.to_string()));
     }
     out
+}
+
+fn format_tool_calls_text(calls: &[ToolCallRecord]) -> String {
+    serde_json::to_string(calls).unwrap_or_else(|_| "[]".to_string())
+}
+
+fn message_text_for_flat_format(msg: &ChatMessage) -> String {
+    if !msg.tool_calls.is_empty() {
+        let calls = format_tool_calls_text(&msg.tool_calls);
+        if msg.content.trim().is_empty() {
+            format!("<tool_calls>{calls}</tool_calls>")
+        } else {
+            format!("{}\n<tool_calls>{calls}</tool_calls>", msg.content)
+        }
+    } else {
+        msg.content.clone()
+    }
 }
 
 fn sharegpt_role(role: &str) -> &str {
@@ -126,19 +148,21 @@ fn serialize_sft_record(item: &BatchItem, format: SftFormat) -> Result<String> {
     match format {
         SftFormat::ChatMl => {
             let mut full = prompt_msgs;
-            full.push(ChatMessage {
-                role: "assistant".to_string(),
-                content: item.response.clone(),
-            });
+            full.push(ChatMessage::new("assistant", item.response.clone()));
             serde_json::to_string(&serde_json::json!({ "messages": full }))
                 .context("failed to serialize ChatML record")
         }
         SftFormat::ShareGpt => {
+            let owned: Vec<String> = prompt_msgs
+                .iter()
+                .map(message_text_for_flat_format)
+                .collect();
             let mut conversations: Vec<ShareGptTurn<'_>> = prompt_msgs
                 .iter()
-                .map(|m| ShareGptTurn {
+                .zip(owned.iter())
+                .map(|(m, text)| ShareGptTurn {
                     from: sharegpt_role(&m.role),
-                    value: &m.content,
+                    value: text,
                 })
                 .collect();
             conversations.push(ShareGptTurn {
@@ -174,7 +198,7 @@ fn serialize_sft_record(item: &BatchItem, format: SftFormat) -> Result<String> {
             };
             let input = history
                 .iter()
-                .map(|m| format!("{}: {}", m.role, m.content))
+                .map(|m| format!("{}: {}", m.role, message_text_for_flat_format(m)))
                 .collect::<Vec<_>>()
                 .join("\n");
             serde_json::to_string(&serde_json::json!({
@@ -297,14 +321,8 @@ pub fn export_dpo_jsonl(
                     &pair.messages,
                     &pair.prompt,
                 ),
-                chosen: [ChatMessage {
-                    role: "assistant".to_string(),
-                    content: pair.chosen.clone(),
-                }],
-                rejected: [ChatMessage {
-                    role: "assistant".to_string(),
-                    content: pair.rejected.clone(),
-                }],
+                chosen: [ChatMessage::new("assistant", pair.chosen.clone())],
+                rejected: [ChatMessage::new("assistant", pair.rejected.clone())],
             })
             .context("failed to serialize DPO messages record")?,
         };
@@ -431,14 +449,8 @@ mod tests {
             prompt: "Solve 2+2".to_string(),
             system_prompt: Some("You are concise.".to_string()),
             messages: vec![
-                ChatMessage {
-                    role: "user".to_string(),
-                    content: "Hi".to_string(),
-                },
-                ChatMessage {
-                    role: "assistant".to_string(),
-                    content: "Hello!".to_string(),
-                },
+                ChatMessage::new("user", "Hi"),
+                ChatMessage::new("assistant", "Hello!"),
             ],
             response: response.to_string(),
             reward,
@@ -594,5 +606,59 @@ mod tests {
         assert_eq!(lines[0]["reference_response"], "good");
         assert_eq!(lines[1]["task_id"], "t2");
         assert!(lines[1]["reference_response"].is_null());
+    }
+
+    #[test]
+    fn rft_export_preserves_tool_calls_without_duplicating_user_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw_batch = serde_json::json!({
+            "version": 2,
+            "items": [{
+                "task_id": "tool_1",
+                "prompt": "Weather in Tokyo?",
+                "system_prompt": "Use tools.",
+                "messages": [
+                    {"role": "system", "content": "Use tools."},
+                    {"role": "user", "content": "Weather in Tokyo?"},
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{"id": "call_1", "name": "get_weather", "arguments": "{\"city\":\"Tokyo\"}"}]
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call_1",
+                        "name": "get_weather",
+                        "content": "{\"temp_c\":22}"
+                    }
+                ],
+                "response": "It is 22C in Tokyo.",
+                "reward": 1.0,
+                "advantage": 1.0,
+                "hard_pass": true,
+                "group_id": "tool_1"
+            }],
+            "preferences": []
+        });
+        let batch_path = dir.path().join("batch_v2.json");
+        std::fs::write(&batch_path, serde_json::to_string(&raw_batch).unwrap()).unwrap();
+        let batch = crate::protocol::load_batch(&batch_path).unwrap();
+
+        let chatml_path = dir.path().join("chatml.jsonl");
+        export_rft_jsonl(&batch, &chatml_path, SftFormat::ChatMl).unwrap();
+        let row: Value =
+            serde_json::from_str(std::fs::read_to_string(&chatml_path).unwrap().trim()).unwrap();
+        let msgs = row["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 5);
+        assert_eq!(msgs[1]["role"], "user");
+        assert_eq!(msgs[1]["content"], "Weather in Tokyo?");
+        assert_eq!(msgs[2]["role"], "assistant");
+        assert_eq!(msgs[2]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(msgs[2]["tool_calls"][0]["name"], "get_weather");
+        assert_eq!(msgs[3]["role"], "tool");
+        assert_eq!(msgs[3]["tool_call_id"], "call_1");
+        assert_eq!(msgs[3]["name"], "get_weather");
+        assert_eq!(msgs[4]["role"], "assistant");
+        assert_eq!(msgs[4]["content"], "It is 22C in Tokyo.");
     }
 }
