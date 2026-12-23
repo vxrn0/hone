@@ -53,10 +53,14 @@ flowchart TD
 
 ## Roadmap (`v0.2.0`)
 
-After stabilizing `v0.1.0`:
-- Native Rust `hone-harness` (two-level `Propose–Probe–Compose` recursion inspired by Harness²)
-- Transfer-gated Skill Library / Episodic Memory
-- Asynchronous rare RLHF (`review_queue.jsonl` → periodic DPO/ORPO tie-breaking)
+Planned hybrid RSI expansion after `v0.1.0` (full design in [docs/v0.2-architecture.md](docs/v0.2-architecture.md)):
+- **Native Rust `hone-harness`** — two-level `Propose–Probe–Compose` + harnessing-level recursion (Harness²)
+- **Transfer-gated Skill Library** — episodic memory of reusable procedures/heuristics/scripts separate from `ReplayBuffer`
+- **Expanded System 2 → System 1 distillation** — multi-branch search (best-of-N / MCTS), `<think>` compression, and harness-to-weights distillation
+- **Asynchronous rare RLHF** — `review_queue.jsonl` + `hone review` → periodic DPO/ORPO tie-breaking every N generations
+- **Proposer & gate hardening** — test anti-gaming, task evolution, `tool_use` synthesis, and regression gating for `HarnessState` / `SkillLibrary`
+
+Target milestone after `v0.2.0`: recursive self-improvement run on **Inkling 2 mini**.
 
 ## Architecture
 
@@ -110,6 +114,7 @@ hone rollback 0
 - [Backends & Hardware](docs/backends.md) — hardware matrix, inference engines, API config, trainer backends
 - [Verifiers & Retention Gate](docs/verifiers.md) — deterministic verifiers, normalized gating, lineage & rollback
 - [Configuration & Workspace](docs/config.md) — `checkpoint_path` vs `inference_path`, crates, CLI commands
+- [`v0.2.0` Architecture & Roadmap](docs/v0.2-architecture.md) — hybrid RSI plan (`hone-harness`, `SkillLibrary`, MCTS/harness distillation, rare RLHF)
 
 ## License
 
