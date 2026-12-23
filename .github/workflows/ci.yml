@@ -142,9 +142,125 @@ jobs:
             rm -rf "$TMP_MODE"
           done
 
+      - name: Contract-test UNSLOTH_WORKER_PY (rft/dpo/grpo + real hone __score)
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re, subprocess, sys, tempfile, types
+
+          src = pathlib.Path("crates/hone-trainer/src/backends/unsloth.rs").read_text(encoding="utf-8")
+          m = re.search(r'pub const UNSLOTH_WORKER_PY: &str = r#"(.*?)"#;', src, re.S)
+          assert m, "UNSLOTH_WORKER_PY not found"
+
+          with tempfile.TemporaryDirectory() as tmp:
+              tmp = pathlib.Path(tmp)
+              worker = tmp / "worker.py"
+              worker.write_text(m.group(1), encoding="utf-8")
+
+              hone_bin = pathlib.Path("target/debug/hone").resolve()
+              proj = tmp / "proj"
+              subprocess.run(
+                  [str(hone_bin), "init", "contract", "--mock", "--dir", str(proj), "--output", "yaml", "--force"],
+                  check=True, stdout=subprocess.DEVNULL,
+              )
+
+              # Create lightweight stub modules mimicking unsloth/peft/datasets/trl APIs
+              stubs = tmp / "stubs"
+              stubs.mkdir()
+              (stubs / "datasets.py").write_text(
+                  "import json\n"
+                  "class DS(list):\n"
+                  "    def map(self, fn):\n"
+                  "        return DS([{**r, **fn(r)} for r in self])\n"
+                  "def load_dataset(fmt, data_files=None, split=None):\n"
+                  "    return DS(json.loads(line) for line in open(data_files) if line.strip())\n"
+              )
+              (stubs / "peft.py").write_text(
+                  "class PeftModel:\n"
+                  "    @staticmethod\n"
+                  "    def from_pretrained(model, path, is_trainable=True): return model\n"
+              )
+              (stubs / "unsloth.py").write_text(
+                  "class DummyTok:\n"
+                  "    def apply_chat_template(self, msgs, tokenize=False): return str(msgs)\n"
+                  "    def save_pretrained(self, out): pass\n"
+                  "class DummyModel:\n"
+                  "    def save_pretrained(self, out): pass\n"
+                  "class FastLanguageModel:\n"
+                  "    @staticmethod\n"
+                  "    def from_pretrained(**kw): return DummyModel(), DummyTok()\n"
+                  "    @staticmethod\n"
+                  "    def get_peft_model(model, **kw): return model\n"
+              )
+              (stubs / "trl.py").write_text(
+                  "class State:\n"
+                  "    global_step = 3\n"
+                  "class Res:\n"
+                  "    training_loss = 0.25\n"
+                  "class SFTConfig:\n"
+                  "    def __init__(self, max_length=None, dataset_text_field=None, **kw): self.kw = kw\n"
+                  "class DPOConfig:\n"
+                  "    def __init__(self, beta=None, max_length=None, **kw): self.kw = kw\n"
+                  "class GRPOConfig:\n"
+                  "    def __init__(self, beta=None, max_completion_length=None, **kw):\n"
+                  "        assert max_completion_length and max_completion_length >= 512, max_completion_length\n"
+                  "        self.kw = kw\n"
+                  "class _BaseTrainer:\n"
+                  "    def __init__(self, **kw):\n"
+                  "        self.kw = kw\n"
+                  "        self.state = State()\n"
+                  "    def train(self): return Res()\n"
+                  "class SFTTrainer(_BaseTrainer): pass\n"
+                  "class DPOTrainer(_BaseTrainer): pass\n"
+                  "class GRPOTrainer(_BaseTrainer):\n"
+                  "    def train(self):\n"
+                  "        rf = self.kw['reward_funcs']\n"
+                  "        scores = rf(\n"
+                  "            prompts=['Return JSON', 'Return JSON'],\n"
+                  "            completions=[\"<think>ok</think>{\\\"status\\\":\\\"ok\\\",\\\"answer\\\":\\\"42\\\"}\", 'bad'],\n"
+                  "            task_id=['train_json_1', 'train_json_1'],\n"
+                  "        )\n"
+                  "        assert len(scores) == 2 and scores[0] > scores[1], scores\n"
+                  "        return Res()\n"
+              )
+
+              env = dict(os.environ)
+              env["PYTHONPATH"] = str(stubs)
+              env["HONE_SCORE_CMD"] = f"{hone_bin} __score --config {proj / 'hone.yaml'}"
+              for alg, rows in [
+                  ("rft", [{"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}]}]),
+                  ("dpo", [{"prompt": "p", "chosen": "good", "rejected": "bad"}]),
+                  ("grpo", [{"task_id": "train_json_1", "prompt": "Return JSON"}]),
+              ]:
+                  ds = tmp / f"{alg}.jsonl"
+                  ds.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+                  spec = tmp / f"{alg}.json"
+                  spec.write_text(json.dumps({
+                      "algorithm": alg,
+                      "model": "mock-model",
+                      "dataset_path": str(ds),
+                      "output_dir": str(tmp / f"out_{alg}"),
+                      "max_seq_len": 2048,
+                      "load_in_4bit": True,
+                      "lora_rank": 8,
+                      "lora_alpha": 16.0,
+                      "lora_dropout": 0.05,
+                      "target_modules": ["q_proj"],
+                      "batch_size": 1,
+                      "grad_accum_steps": 1,
+                      "epochs": 1,
+                      "learning_rate": 1e-4,
+                      "kl_beta": 0.04,
+                  }))
+                  r = subprocess.run([sys.executable, str(worker), str(spec)], env=env, capture_output=True, text=True)
+                  assert r.returncode == 0, f"{alg} failed: {r.stderr}\n{r.stdout}"
+                  assert "global_step=3 train_loss=0.250000" in r.stdout, r.stdout
+                  print(f"UNSLOTH_WORKER_PY {alg} contract OK")
+          PY
+
   macos:
     name: Tests & Smoke (macOS)
     runs-on: macos-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@v7
