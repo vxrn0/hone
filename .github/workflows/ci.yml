@@ -92,18 +92,18 @@ jobs:
           TMP_PLAN_CFG="$TMP_YAML/hone_plan.yaml"
           python3 - "$TMP_YAML/hone.yaml" "$TMP_PLAN_CFG" "$TMP_YAML/model" <<'PY'
           import pathlib, sys
-          lines = pathlib.Path(sys.argv[1]).read_text().splitlines()
+          lines = [
+              line
+              for line in pathlib.Path(sys.argv[1]).read_text().splitlines()
+              if not line.strip().startswith("checkpoint_path:")
+          ]
           out = []
-          replaced = False
+          inserted = False
           for line in lines:
-              if line.strip().startswith("checkpoint_path:"):
+              out.append(line)
+              if line.strip() == "model:" and not inserted:
                   out.append(f"  checkpoint_path: {sys.argv[3]}")
-                  replaced = True
-              else:
-                  out.append(line)
-                  if line.strip() == "model:" and not replaced:
-                      out.append(f"  checkpoint_path: {sys.argv[3]}")
-                      replaced = True
+                  inserted = True
           pathlib.Path(sys.argv[2]).write_text("\n".join(out) + "\n")
           PY
           "$BIN" plan --config "$TMP_PLAN_CFG" --json > "$TMP_YAML/plan.json"
