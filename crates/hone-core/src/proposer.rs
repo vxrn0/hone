@@ -7,7 +7,7 @@ use crate::config::InferenceConfig;
 use crate::inference::{run_task_rollout, DefaultToolExecutor, GenerateRequest, InferenceEngine};
 use crate::types::{
     split_think_and_answer, OutputFormat, SandboxApplyMode, SandboxSpec, Task, TaskConstraints,
-    TaskDomain, VerifierPipeline,
+    TaskDomain, ToolDefinition, VerifierPipeline,
 };
 
 #[derive(Debug, Clone)]
@@ -48,7 +48,14 @@ struct RawProposedTask {
     required_keys: Vec<String>,
     #[serde(default)]
     test_code: Option<String>,
+    #[serde(default)]
+    tools: Vec<ToolDefinition>,
+    #[serde(default)]
+    required_tools: Vec<String>,
 }
+
+const EVAL_JACCARD_LEAK_THRESHOLD: f64 = 0.85;
+const EVAL_JACCARD_MIN_TOKENS: usize = 4;
 
 fn normalize_prompt(prompt: &str) -> String {
     prompt
@@ -56,6 +63,50 @@ fn normalize_prompt(prompt: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_lowercase()
+}
+
+fn prompt_tokens(prompt: &str) -> HashSet<String> {
+    prompt
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| tok.to_ascii_lowercase())
+        .collect()
+}
+
+fn is_near_eval_duplicate(candidate: &HashSet<String>, eval_sets: &[HashSet<String>]) -> bool {
+    if candidate.len() < EVAL_JACCARD_MIN_TOKENS {
+        return false;
+    }
+    eval_sets.iter().any(|existing| {
+        if existing.len() < EVAL_JACCARD_MIN_TOKENS {
+            return false;
+        }
+        let inter = candidate.intersection(existing).count() as f64;
+        let union = candidate.union(existing).count() as f64;
+        union > 0.0 && (inter / union) >= EVAL_JACCARD_LEAK_THRESHOLD
+    })
+}
+
+fn has_nontrivial_assert(test_code: &str) -> bool {
+    for line in test_code.lines() {
+        let trimmed = line.trim();
+        let rest = if let Some(r) = trimmed.strip_prefix("assert ") {
+            r
+        } else if let Some(r) = trimmed.strip_prefix("assert(") {
+            r.strip_suffix(')').unwrap_or(r)
+        } else {
+            continue;
+        };
+        let expr = rest.split(',').next().unwrap_or(rest).trim();
+        if expr.is_empty() || expr == "True" || expr == "1" || expr == "not False" {
+            continue;
+        }
+        if expr.contains('(') || expr.contains("==") || expr.contains("!=") || expr.contains(" in ")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn extract_json_payload(text: &str) -> &str {
@@ -100,7 +151,7 @@ pub fn build_proposer_prompt(domain: TaskDomain, seed: Option<&Task>, index: usi
             r#"Return ONLY a JSON object: {"prompt":"...","test_code":"from solution import *\nassert ..."}. Provide a Python function task and deterministic assert tests."#
         }
         TaskDomain::ToolUse => {
-            r#"Return ONLY a JSON object: {"prompt":"...","required_keys":["status","answer"]}. Create a structured verification task."#
+            r#"Return ONLY a JSON object: {"prompt":"...","tools":[{"name":"tool_name","description":"...","parameters":{"type":"object","properties":{}},"mock_result":"{...}"}],"required_tools":["tool_name"]}. Provide at least one callable tool with deterministic mock_result."#
         }
     };
 
@@ -123,7 +174,7 @@ pub fn parse_proposed_task(raw_output: &str, domain: TaskDomain, task_id: String
     }
 
     match domain {
-        TaskDomain::StrictIf | TaskDomain::ToolUse => {
+        TaskDomain::StrictIf => {
             let required_keys: Vec<String> = raw
                 .required_keys
                 .into_iter()
@@ -143,6 +194,46 @@ pub fn parse_proposed_task(raw_output: &str, domain: TaskDomain, task_id: String
                 constraints: TaskConstraints {
                     format: OutputFormat::JsonObject,
                     required_keys,
+                    ..Default::default()
+                },
+                sandbox: None,
+                metadata: serde_json::json!({ "source": "self_play_proposer" }),
+            })
+        }
+        TaskDomain::ToolUse => {
+            let tools: Vec<ToolDefinition> = raw
+                .tools
+                .into_iter()
+                .filter(|t| !t.name.trim().is_empty())
+                .collect();
+            if tools.is_empty() {
+                return None;
+            }
+            let tool_names: HashSet<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+            let required_tools: Vec<String> = raw
+                .required_tools
+                .into_iter()
+                .map(|n| n.trim().to_string())
+                .filter(|n| !n.is_empty())
+                .collect();
+            if required_tools.is_empty()
+                || required_tools
+                    .iter()
+                    .any(|n| !tool_names.contains(n.as_str()))
+            {
+                return None;
+            }
+            Some(Task {
+                id: task_id,
+                domain: TaskDomain::ToolUse,
+                prompt,
+                system_prompt: None,
+                messages: Vec::new(),
+                tools,
+                constraints: TaskConstraints {
+                    required_tools,
+                    max_tool_calls: Some(4),
+                    max_turns: Some(6),
                     ..Default::default()
                 },
                 sandbox: None,
@@ -174,7 +265,7 @@ pub fn parse_proposed_task(raw_output: &str, domain: TaskDomain, task_id: String
         }
         TaskDomain::Code => {
             let test_code = raw.test_code?.trim().to_string();
-            if !test_code.contains("assert ") && !test_code.contains("assert(") {
+            if !has_nontrivial_assert(&test_code) {
                 return None;
             }
             let full_test = if test_code.contains("from solution import") {
@@ -241,6 +332,11 @@ pub fn propose_tasks(
         .chain(req.existing_eval.iter())
         .map(|t| normalize_prompt(&t.prompt))
         .collect();
+    let eval_token_sets: Vec<HashSet<String>> = req
+        .existing_eval
+        .iter()
+        .map(|t| prompt_tokens(&t.prompt))
+        .collect();
     let mut existing_ids: HashSet<String> = req
         .existing_train
         .iter()
@@ -285,10 +381,12 @@ pub fn propose_tasks(
         stats.parsed += 1;
 
         let norm = normalize_prompt(&candidate.prompt);
-        if !seen.insert(norm) {
+        let cand_tokens = prompt_tokens(&candidate.prompt);
+        if seen.contains(&norm) || is_near_eval_duplicate(&cand_tokens, &eval_token_sets) {
             stats.dropped_duplicate += 1;
             continue;
         }
+        seen.insert(norm);
         stats.validated += 1;
 
         if req.filter_frontier && req.verify_samples > 0 {
@@ -367,5 +465,31 @@ mod tests {
         let mut seq = 0usize;
         assert_eq!(next_unique_task_id(1, &mut seq, &mut ids), "selfplay_g1_3");
         assert_eq!(next_unique_task_id(1, &mut seq, &mut ids), "selfplay_g1_4");
+    }
+
+    #[test]
+    fn parses_tool_use_rejects_trivial_assert_and_catches_eval_overlap() {
+        let tool_out = r#"{"prompt":"Look up weather for Tokyo using get_weather.","tools":[{"name":"get_weather","description":"Weather","parameters":{"type":"object"},"mock_result":"{\"temp\":22}"}],"required_tools":["get_weather"]}"#;
+        let t_tool = parse_proposed_task(tool_out, TaskDomain::ToolUse, "tu1".into()).unwrap();
+        assert_eq!(t_tool.domain, TaskDomain::ToolUse);
+        assert_eq!(t_tool.tools.len(), 1);
+        assert_eq!(t_tool.constraints.required_tools, vec!["get_weather"]);
+
+        let missing_tool = r#"{"prompt":"Call missing tool.","tools":[{"name":"a","description":"A"}],"required_tools":["b"]}"#;
+        assert!(parse_proposed_task(missing_tool, TaskDomain::ToolUse, "tu2".into()).is_none());
+
+        let trivial_assert =
+            r#"{"prompt":"Write python function noop().","test_code":"assert True"}"#;
+        assert!(parse_proposed_task(trivial_assert, TaskDomain::Code, "c1".into()).is_none());
+
+        let eval_sets = vec![prompt_tokens("Compute the sum of two positive integers.")];
+        assert!(is_near_eval_duplicate(
+            &prompt_tokens("Compute the sum of two positive integers!"),
+            &eval_sets
+        ));
+        assert!(!is_near_eval_duplicate(
+            &prompt_tokens("Reverse a linked list in Python using O(1) space."),
+            &eval_sets
+        ));
     }
 }

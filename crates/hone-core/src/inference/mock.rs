@@ -156,6 +156,10 @@ impl InferenceEngine for MockInferenceEngine {
                 format!(
                     r#"{{"prompt":"Write a Python function solve() returning 42 (variant {id}).","test_code":"assert solve() == 42"}}"#
                 )
+            } else if lower.contains("domain tooluse") {
+                format!(
+                    r#"{{"prompt":"Use get_weather to fetch Tokyo weather (variant {id}).","tools":[{{"name":"get_weather","description":"Fetch weather","parameters":{{"type":"object","properties":{{"city":{{"type":"string"}}}}}},"mock_result":"{{\"temp_c\":22}}"}}],"required_tools":["get_weather"]}}"#
+                )
             } else {
                 format!(
                     r#"{{"prompt":"Return a JSON object with status and answer fields (variant {id}).","required_keys":["status","answer"]}}"#
