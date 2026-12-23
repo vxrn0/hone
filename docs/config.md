@@ -21,7 +21,7 @@ training:
 
 ## Workspace Crates
 
-- **`hone-core`**: Config parsing, hardware probing, 3-tier VRAM/RAM/disk-mmap planner (`hone plan`), `setup`/`doctor`, inference profiles, Batch v2 curation + replay buffer, `RetentionGate`, ledger, and orchestrator.
+- **`hone-core`**: Config parsing, hardware probing, 3-tier VRAM/RAM/disk-mmap planner (`hone plan`), `setup`/`doctor`, inference profiles, adaptive frontier curriculum (`.hone/curriculum.jsonl`), self-play task proposer, System 2 → System 1 reflection loop, Batch v2 curation + replay buffer, `RetentionGate`, ledger, and orchestrator.
 - **`hone-verifiers`**: Composable deterministic verifiers (`strict_if`, `loop_budget`, `code_sandbox`, `answer_match`, `tool_use`).
 - **`hone-trainer`**: Trainer protocol, JSONL dataset exporters, pure-Rust GGUF v3 LoRA exporter, and trainer backend runners (`#![forbid(unsafe_code)]`).
 - **`hone-cli`**: `hone` CLI binary exposing:
@@ -31,7 +31,23 @@ training:
   - `plan` — compute 3-tier VRAM / RAM / disk-mmap tensor placement (`--json`)
   - `step` / `run` — execute one generation or `--steps N` sequential generations
   - `dataset` — `list` built-in presets (`math`, `code`, `json`) or `pull <preset|owner/dataset>` from HuggingFace
+  - `propose` — generate novel verifiable self-play tasks (`strict_if`, `reasoning`, `code`) with eval-leakage guard and optional frontier filter
   - `ledger` / `rollback` — inspect generation history and roll back active adapter pointers
+
+## RSI Controls: Curriculum, Reflection & Self-Play
+
+Configure these optional controls in `hone.yaml`:
+
+```yaml
+data:
+  propose_per_step: 2        # 0 disables automatic task generation during `hone step` / `hone run`
+inference:
+  reflection_rounds: 1       # 0 disables System 2 verifier-guided retries during training rollouts
+```
+
+- **Adaptive frontier curriculum (`.hone/curriculum.jsonl`)**: Hone tracks rolling per-task pass rates via EMA and prioritizes unseen tasks first, then tasks near the capability frontier (`pass_rate ≈ 0.5`), with a bounded staleness bonus so mastered or difficult tasks are periodically revisited.
+- **System 2 → System 1 reflection (`inference.reflection_rounds`)**: When a training rollout fails verification, Hone feeds deterministic verifier outcomes back to the model for up to `reflection_rounds` revision attempts. Winning revised answers are stripped of the draft/feedback transcript before curation so training distills the verified solution into a single System 1 pass. Held-out evaluation stays greedy (`eval_temperature = 0.0`) with **no** reflection.
+- **Self-play task proposer (`hone propose` / `data.propose_per_step`)**: Uses the active engine to propose novel verifiable tasks seeded from `train_tasks`, skips malformed specs and prompts matching either `train_tasks` or `eval_tasks`, assigns collision-free `selfplay_g<gen>_<n>` IDs, and optionally runs frontier solvability checks (`--verify-samples N`, disable with `--no-filter`).
 
 ## Multi-Turn `tool_use` Tasks
 

@@ -74,7 +74,7 @@ Prebuilt binaries for Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`):
 curl -fsSL https://raw.githubusercontent.com/vxrn0/hone/main/install.sh | sh
 ```
 
-Optional env vars: `HONE_VERSION=v0.1.0-beta.1` (pin a version) and `HONE_INSTALL_DIR=/usr/local/bin` (default: `~/.local/bin`).
+Optional env vars: `HONE_VERSION=v0.1.0` (pin a version) and `HONE_INSTALL_DIR=/usr/local/bin` (default: `~/.local/bin`).
 
 From source:
 

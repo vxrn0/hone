@@ -12,6 +12,7 @@ Recursive self-improvement breaks down if reward hacking or quiet regressions co
 
 ## Retention Gate & Rollback
 
-- **Greedy Evaluation**: Baseline and candidate evaluations run at `eval_temperature = 0.0` (with `logprobs` disabled) for reproducible cross-generation comparisons.
+- **Greedy Evaluation**: Baseline and candidate evaluations run at `eval_temperature = 0.0` (with `logprobs` disabled and `reflection_rounds` disabled) for reproducible cross-generation comparisons of single-pass System 1 performance.
+- **Verifier-Guided Reflection (Training Only)**: When `inference.reflection_rounds > 0`, failing verifier outcomes and details are fed back to the model during training rollouts to produce a corrected candidate. Only the clean original prompt and winning answer are passed to curation.
 - **Normalized Metric Gating**: Checks suite-wide `min_overall_delta` and `max_hard_pass_drop`, and enforces `max_sub_metric_drop` strictly on normalized score metrics (`*.score`, `*.matched`, `domain.*`) so raw latency or token counters do not trigger false rejections.
 - **Regression Diff, Lineage & Automatic Rollback**: Writes task-level `improved`, `regressed`, and `unchanged` diffs to `retention_report.json`. Accepted candidates become the active `parent_generation` in the atomic JSONL ledger; rejected candidates automatically roll back both the inference server and the active pointer.
