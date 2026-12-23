@@ -6,7 +6,7 @@ Recursive self-improvement breaks down if reward hacking or quiet regressions co
 
 - **`strict_if`**: Enforces formatting and structural constraints (JSON parsing/schema keys, exact tag wrappers, code blocks, line/word/char limits, forbidden substrings/phrases, and trailing-chatter checks).
 - **`loop_budget`**: Penalizes degenerate n-gram repetition, excessive token budgets, and oversized `<think>` reasoning traces.
-- **`code_sandbox`**: Runs generated code against test suites in an isolated temp directory with anti-tampering protection on test files, Unix process-group timeout enforcement, and partial test-pass scoring.
+- **`code_sandbox`**: Runs generated code against test suites in an isolated temp directory with a cleared/allowlisted environment (stripping parent secrets such as API keys), anti-tampering protection on test files, Unix process-group timeout enforcement, and partial test-pass scoring. **Note:** this is not kernel/container isolation (no `bwrap`/seccomp/cgroups); run untrusted workloads inside a container or VM.
 - **`answer_match`**: Extracts candidate answers (such as `<answer>` tags or final numeric expressions) and validates exact, case-insensitive, or tolerance-bounded numeric equivalence.
 - **`tool_use`**: Activates on `tool_use` tasks (or tasks declaring `tools` / `required_tools`). Validates declared tool names, JSON object arguments, required tool coverage, `max_tool_calls` / `max_turns` budgets, and non-empty final completion after the multi-turn loop.
 

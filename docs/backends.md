@@ -49,7 +49,7 @@ inference:
 | Backend (`training.backend`) | Supported Algorithms | Notes |
 | --- | --- | --- |
 | `soup` | `rft` (`sft`), `dpo`, `orpo`, `grpo` | Declarative YAML runner; supports `training.stream_layers` |
-| `unsloth` | `rft`, `dpo`, `grpo` | Fast LoRA/QLoRA; `grpo` uses `HONE_SCORE_CMD="hone __score --config hone.yaml"` |
+| `unsloth` | `rft`, `dpo`, `grpo` | Fast LoRA/QLoRA; `grpo` uses `HONE_SCORE_CMD="hone __score --config hone.yaml"` and optional `HONE_MAX_COMPLETION_LENGTH` |
 | `lorasmith` | `rft` | Pure-Rust LoRA trainer (`rft`/SFT only); ideal for CPU/Vulkan or zero-Python setups |
 | `mlx_lm_lora` | `rft` (`sft`), `dpo`, `orpo`, `grpo`, `ppo` | Apple Silicon MLX backend; adds `--load-in-4bits` for 4-bit QLoRA |
 | `oumi` | `rft` (`TRL_SFT`), `dpo` (`TRL_DPO`), `grpo` (`TRL_GRPO`) | Runs `oumi train -c ...` in isolated venv |

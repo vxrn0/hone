@@ -103,6 +103,8 @@ hone run --steps 3
 hone rollback 0
 ```
 
+**Note on verification scope:** CI verifies formatting, Clippy, Rust unit tests, Python worker syntax, and end-to-end `--mock` CLI workflows across Linux and macOS. Real-hardware backend integrations (`soup`, `unsloth`, `verl`, `oumi`, `mlx_lm_lora`, `llama-server`, `tabbyAPI`, etc.) are not exercised in hosted CPU CI; run `hone doctor` and a small `hone step` on your target host first.
+
 ## Documentation
 
 - [Backends & Hardware](docs/backends.md) — hardware matrix, inference engines, API config, trainer backends
