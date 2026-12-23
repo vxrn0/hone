@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -26,32 +30,120 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
-        run: |
-          if compgen -G "crates/*/Cargo.toml" > /dev/null; then
-            cargo fmt --all -- --check
-          fi
+        run: cargo fmt --all -- --check
 
       - name: Run Clippy
-        run: |
-          if compgen -G "crates/*/Cargo.toml" > /dev/null; then
-            cargo clippy --workspace --all-targets -- -D warnings
-          fi
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Check rustdoc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --locked
 
       - name: Run tests
+        run: cargo test --workspace --locked
+
+      - name: Validate embedded Python worker syntax
         run: |
-          if compgen -G "crates/*/Cargo.toml" > /dev/null; then
-            cargo test --workspace
+          python3 - <<'PY'
+          import ast, pathlib, re
+          src = pathlib.Path("crates/hone-trainer/src/backends/unsloth.rs").read_text(encoding="utf-8")
+          m = re.search(r'pub const UNSLOTH_WORKER_PY: &str = r#"(.*?)"#;', src, re.S)
+          assert m, "UNSLOTH_WORKER_PY not found"
+          code = m.group(1)
+          ast.parse(code, filename="unsloth_worker.py")
+          print("UNSLOTH_WORKER_PY syntax OK", len(code.splitlines()), "lines")
+          PY
+
+      - name: Validate shell scripts
+        run: |
+          sh -n install.sh
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck install.sh
           fi
 
-      - name: CLI smoke check (mock init, setup dry-run, doctor, step, __score)
+      - name: Build CLI binary
+        run: cargo build --locked --bin hone
+
+      - name: CLI smoke matrix (mock workflows)
         run: |
+          set -euo pipefail
+          BIN="./target/debug/hone"
+          TMP_YAML="$(mktemp -d)"
+          TMP_TOML="$(mktemp -d)"
+          trap 'rm -rf "$TMP_YAML" "$TMP_TOML"' EXIT
+
+          "$BIN" --version
+          "$BIN" dataset list
+
+          # YAML & TOML init
+          "$BIN" init demo --mock --dir "$TMP_YAML" --output yaml --force
+          "$BIN" init demo --mock --dir "$TMP_TOML" --output toml --force
+          "$BIN" setup --config "$TMP_TOML/hone.toml" --dry-run
+          "$BIN" doctor --config "$TMP_TOML/hone.toml" --json > /dev/null
+
+          # Preflight, plan, multi-step RFT run, ledger & rollback
+          "$BIN" setup --config "$TMP_YAML/hone.yaml" --dry-run
+          "$BIN" doctor --config "$TMP_YAML/hone.yaml" --json > /dev/null
+          "$BIN" plan --config "$TMP_YAML/hone.yaml" --json > /dev/null
+          "$BIN" run --config "$TMP_YAML/hone.yaml" --steps 2
+
+          # Self-play proposer across all domains (including repeated call for ID collision check)
+          for dom in strict_if strict_if reasoning code tool_use; do
+            "$BIN" propose --config "$TMP_YAML/hone.yaml" --count 2 --domain "$dom" --no-filter
+          done
+
+          # Ledger JSON & rollback
+          "$BIN" ledger --config "$TMP_YAML/hone.yaml" --json > "$TMP_YAML/ledger.json"
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert len(d["entries"]) >= 2, d' "$TMP_YAML/ledger.json"
+          "$BIN" rollback 0 --config "$TMP_YAML/hone.yaml"
+
+          # __score pass + fail check
+          SCORE_OUT="$(printf '%s\n' '{"items":[{"task_id":"train_json_1","prompt":"Return JSON","completion":"<think>ok</think>{\"status\":\"ok\",\"answer\":\"42\"}"},{"task_id":"train_json_1","prompt":"Return JSON","completion":"not json"}]}' \
+            | "$BIN" __score --config "$TMP_YAML/hone.yaml")"
+          echo "SCORE_OUT=$SCORE_OUT"
+          python3 -c 'import json,sys; s=json.loads(sys.argv[1])["scores"]; assert len(s)==2 and s[0] > s[1], s' "$SCORE_OUT"
+
+          # DPO, GRPO, and reflection smoke steps
+          for mode in dpo grpo; do
+            TMP_MODE="$(mktemp -d)"
+            "$BIN" init "$mode" --mock --dir "$TMP_MODE" --output yaml --force
+            python3 - "$TMP_MODE/hone.yaml" "$mode" <<'PY'
+          import pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          txt = p.read_text()
+          txt = txt.replace("algorithm: rft", f"algorithm: {sys.argv[2]}")
+          txt = txt.replace("reflection_rounds: 0", "reflection_rounds: 1")
+          p.write_text(txt)
+          PY
+            "$BIN" step --config "$TMP_MODE/hone.yaml" --json > /dev/null
+            rm -rf "$TMP_MODE"
+          done
+
+  macos:
+    name: Tests & Smoke (macOS)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-ci
+
+      - name: Run tests
+        run: cargo test --workspace --locked
+
+      - name: Smoke CLI (mock init & step)
+        run: |
+          set -euo pipefail
+          cargo build --locked --bin hone
           TMP_DIR="$(mktemp -d)"
-          cargo run -p hone-cli -- init demo --mock --dir "$TMP_DIR" --output yaml --force
-          cargo run -p hone-cli -- setup --config "$TMP_DIR/hone.yaml" --dry-run
-          cargo run -p hone-cli -- doctor --config "$TMP_DIR/hone.yaml"
-          cargo run -p hone-cli -- step --config "$TMP_DIR/hone.yaml"
-          cargo run -p hone-cli -- propose --config "$TMP_DIR/hone.yaml" --count 2 --domain strict_if --no-filter
-          cargo run -p hone-cli -- ledger --config "$TMP_DIR/hone.yaml"
-          printf '%s\n' '{"items":[{"task_id":"train_json_1","prompt":"Return JSON","completion":"<think>ok</think>{\"status\":\"ok\",\"answer\":\"42\"}"}]}' \
-            | cargo run -p hone-cli -- __score --config "$TMP_DIR/hone.yaml"
-          rm -rf "$TMP_DIR"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          ./target/debug/hone --version
+          ./target/debug/hone init demo --mock --dir "$TMP_DIR" --output yaml --force
+          ./target/debug/hone step --config "$TMP_DIR/hone.yaml" --json > /dev/null

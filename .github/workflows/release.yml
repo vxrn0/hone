@@ -62,6 +62,16 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --bin hone --target ${{ matrix.target }}
 
+      - name: Smoke release binary
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/hone"
+          "$BIN" --version
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          "$BIN" init release-smoke --mock --dir "$TMP_DIR" --output yaml --force
+          "$BIN" step --config "$TMP_DIR/hone.yaml" --json > /dev/null
+
       - name: Package archive
         run: |
           STAGE="hone-${GITHUB_REF_NAME}-${{ matrix.target }}"
