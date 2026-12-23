@@ -79,7 +79,22 @@ impl ReplayBuffer {
                 .then_with(|| a.task_id.cmp(&b.task_id))
                 .then_with(|| a.response.cmp(&b.response))
         });
-        entries.truncate(max_entries);
+
+        // Keep the best passing response per distinct task_id first so easy high-reward
+        // tasks cannot crowd out rarer tasks when truncating to max_entries.
+        let mut seen_tasks: HashSet<String> = HashSet::new();
+        let mut primary = Vec::new();
+        let mut secondary = Vec::new();
+        for item in entries {
+            if seen_tasks.insert(item.task_id.clone()) {
+                primary.push(item);
+            } else {
+                secondary.push(item);
+            }
+        }
+        primary.extend(secondary);
+        primary.truncate(max_entries);
+        let entries = primary;
 
         let mut payload = String::new();
         for item in &entries {
@@ -550,6 +565,41 @@ mod tests {
         let batch = TrainBatchV2::default();
         write_batch_v2_atomic(&batch, &batch_path).unwrap();
         assert!(batch_path.exists());
+    }
+
+    #[test]
+    fn replay_buffer_preserves_task_diversity_on_truncation() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("replay_div.jsonl");
+        let item = |id: &str, resp: &str, reward: f64| TrainBatchItem {
+            task_id: id.into(),
+            prompt: "p".into(),
+            system_prompt: None,
+            messages: vec![],
+            response: resp.into(),
+            reward,
+            advantage: 0.0,
+            hard_pass: true,
+            mean_logprob: None,
+            token_ids: None,
+            token_logprobs: None,
+            group_id: Some(id.into()),
+        };
+
+        ReplayBuffer::append_passing(
+            &path,
+            &[
+                item("easy", "a1", 1.0),
+                item("easy", "a2", 1.0),
+                item("rare", "r1", 0.6),
+            ],
+            2,
+        )
+        .unwrap();
+
+        let loaded = ReplayBuffer::load(&path).unwrap();
+        let ids: Vec<&str> = loaded.iter().map(|i| i.task_id.as_str()).collect();
+        assert_eq!(ids, vec!["easy", "rare"]);
     }
 
     #[test]

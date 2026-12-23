@@ -143,9 +143,60 @@ pub fn format_verifier_feedback(report: &VerificationReport) -> String {
     }
 }
 
+fn rebuild_clean_tool_transcript(
+    task: &Task,
+    prompt_len: usize,
+    reflected_transcript: &[ChatMessage],
+) -> Vec<ChatMessage> {
+    if prompt_len >= reflected_transcript.len() {
+        return Vec::new();
+    }
+    let tail = &reflected_transcript[prompt_len..];
+    if !tail
+        .iter()
+        .any(|m| m.role == "tool" || !m.tool_calls.is_empty())
+    {
+        return Vec::new();
+    }
+
+    let mut clean = Vec::with_capacity(task.messages.len() + 2 + tail.len());
+    let starts_with_system = task.messages.first().is_some_and(|m| m.role == "system");
+    if !starts_with_system {
+        if let Some(sys) = &task.system_prompt {
+            if !sys.trim().is_empty() {
+                clean.push(ChatMessage::new("system", sys.clone()));
+            }
+        }
+    }
+    clean.extend(task.messages.iter().cloned());
+    let prompt_matches_last = clean
+        .last()
+        .is_some_and(|m| m.role == "user" && m.content == task.prompt);
+    if !prompt_matches_last && (!task.prompt.is_empty() || clean.is_empty()) {
+        clean.push(ChatMessage::new("user", task.prompt.clone()));
+    }
+    clean.extend(tail.iter().cloned());
+    clean
+}
+
+fn select_propose_domain(train_tasks: &[Task], generation: u64) -> crate::types::TaskDomain {
+    let mut domains = Vec::new();
+    for task in train_tasks {
+        if !domains.contains(&task.domain) {
+            domains.push(task.domain);
+        }
+    }
+    if domains.is_empty() {
+        return crate::types::TaskDomain::default();
+    }
+    let idx = (generation.saturating_sub(1) as usize) % domains.len();
+    domains[idx]
+}
+
 /// Runs a training rollout with optional System 2 verifier-guided reflection.
 /// When a reflected attempt wins, its draft/feedback transcript is stripped so
-/// curation distills the verified solution into a single System 1 pass.
+/// curation distills the verified solution into a single System 1 pass while
+/// keeping any tool-call turns emitted during the winning attempt.
 pub fn run_rollout_with_reflection(
     task: &Task,
     cfg: &HoneConfig,
@@ -172,6 +223,7 @@ pub fn run_rollout_with_reflection(
     let mut prev_rollout = best_rollout.clone();
     let mut prev_report = best_report.clone();
     let mut best_from_reflection = false;
+    let mut best_reflection_prefix_len = 0usize;
 
     for round in 1..=cfg.inference.reflection_rounds {
         reflected_messages.push(ChatMessage::new("assistant", prev_rollout.raw_output));
@@ -182,6 +234,18 @@ pub fn run_rollout_with_reflection(
         reflected_task.messages = reflected_messages.clone();
         // Match the trailing feedback message so OpenAI-compatible clients do not append a duplicate user turn.
         reflected_task.prompt = feedback;
+
+        let has_leading_system = reflected_messages
+            .first()
+            .is_some_and(|m| m.role == "system");
+        let extra_sys = usize::from(
+            !has_leading_system
+                && task
+                    .system_prompt
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()),
+        );
+        let prefix_len = reflected_messages.len() + extra_sys;
 
         let candidate_rollout = run_task_rollout(
             &reflected_task,
@@ -200,6 +264,7 @@ pub fn run_rollout_with_reflection(
             best_rollout = candidate_rollout.clone();
             best_report = candidate_report.clone();
             best_from_reflection = true;
+            best_reflection_prefix_len = prefix_len;
         }
         if best_report.hard_pass {
             break;
@@ -209,10 +274,14 @@ pub fn run_rollout_with_reflection(
     }
 
     if best_from_reflection {
-        // Distill System 2 -> System 1: drop critique/draft history so training conditions on clean task.messages.
+        // Distill System 2 -> System 1: drop critique/draft history while preserving tool turns.
         best_rollout.task_id = task.id.clone();
         best_rollout.prompt = task.prompt.clone();
-        best_rollout.transcript.clear();
+        best_rollout.transcript = rebuild_clean_tool_transcript(
+            task,
+            best_reflection_prefix_len,
+            &best_rollout.transcript,
+        );
     }
 
     Ok((best_rollout, best_report))
@@ -458,7 +527,7 @@ impl<'a> Orchestrator<'a> {
 
         let gen_id = self.ledger.next_generation_id()?;
         if self.cfg.data.propose_per_step > 0 {
-            let domain = train_tasks.first().map(|t| t.domain).unwrap_or_default();
+            let domain = select_propose_domain(&train_tasks, gen_id);
             let proposed = propose_tasks(
                 &ProposeRequest {
                     count: self.cfg.data.propose_per_step,
@@ -950,6 +1019,58 @@ mod tests {
         assert_eq!(rollout.prompt, task.prompt);
         assert!(rollout.transcript.is_empty());
         assert!(rollout.raw_output.contains("{\"ok\":true}"));
+    }
+
+    #[test]
+    fn select_propose_domain_rotates_distinct_domains() {
+        let mut t1 = make_task("a");
+        t1.domain = crate::types::TaskDomain::StrictIf;
+        let mut t2 = make_task("b");
+        t2.domain = crate::types::TaskDomain::StrictIf;
+        let mut t3 = make_task("c");
+        t3.domain = crate::types::TaskDomain::Code;
+        let tasks = vec![t1, t2, t3];
+        assert_eq!(
+            select_propose_domain(&tasks, 1),
+            crate::types::TaskDomain::StrictIf
+        );
+        assert_eq!(
+            select_propose_domain(&tasks, 2),
+            crate::types::TaskDomain::Code
+        );
+        assert_eq!(
+            select_propose_domain(&tasks, 3),
+            crate::types::TaskDomain::StrictIf
+        );
+    }
+
+    #[test]
+    fn rebuild_clean_tool_transcript_strips_critique_and_keeps_tool_turns() {
+        let task = make_task("tu_refl");
+        let reflected = vec![
+            ChatMessage::new("user", task.prompt.clone()),
+            ChatMessage::new("assistant", "bad draft"),
+            ChatMessage::new("user", "Verification failed"),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![crate::types::ToolCallRecord {
+                    id: Some("c1".into()),
+                    name: "search".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            ChatMessage::tool_result("c1", "search", "ok"),
+            ChatMessage::new("assistant", "final"),
+        ];
+        let clean = rebuild_clean_tool_transcript(&task, 3, &reflected);
+        assert_eq!(clean.len(), 4);
+        assert_eq!(clean[0].role, "user");
+        assert_eq!(clean[0].content, task.prompt);
+        assert_eq!(clean[1].role, "assistant");
+        assert_eq!(clean[1].tool_calls.len(), 1);
+        assert_eq!(clean[2].role, "tool");
+        assert_eq!(clean[3].role, "assistant");
+        assert_eq!(clean[3].content, "final");
     }
 
     #[test]
