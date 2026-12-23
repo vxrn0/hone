@@ -513,6 +513,15 @@ impl<'a> Orchestrator<'a> {
             DEFAULT_REPLAY_MAX_ENTRIES,
         )?;
 
+        if curation.batch.items.is_empty() && curation.batch.preferences.is_empty() {
+            anyhow::bail!(
+                "generation {gen_id} produced an empty training batch ({} rollouts, {} passing, {} zero-variance groups); increase inference.samples_per_task, enable inference.reflection_rounds, or add tasks with `hone propose`",
+                curation.total_rollouts,
+                curation.hard_pass_rollouts,
+                curation.zero_variance_groups
+            );
+        }
+
         let mut job = build_train_job(
             self.cfg,
             self.hw,

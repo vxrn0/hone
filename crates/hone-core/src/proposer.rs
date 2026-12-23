@@ -58,12 +58,21 @@ fn normalize_prompt(prompt: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn strip_code_fence(text: &str) -> &str {
+fn extract_json_payload(text: &str) -> &str {
     let trimmed = text.trim();
-    if let Some(rest) = trimmed.strip_prefix("```") {
-        let after_lang = rest.split_once('\n').map(|(_, body)| body).unwrap_or(rest);
-        if let Some(body) = after_lang.rsplit_once("```").map(|(b, _)| b) {
-            return body.trim();
+    if trimmed.starts_with('{') {
+        return trimmed;
+    }
+    if let Some(fence_start) = trimmed.find("```") {
+        let rest = &trimmed[fence_start + 3..];
+        let body = rest.split_once('\n').map(|(_, b)| b).unwrap_or(rest);
+        if let Some(end) = body.find("```") {
+            return body[..end].trim();
+        }
+    }
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
+        if start < end {
+            return trimmed[start..=end].trim();
         }
     }
     trimmed
@@ -106,7 +115,7 @@ pub fn parse_proposed_task(raw_output: &str, domain: TaskDomain, task_id: String
     if unclosed {
         return None;
     }
-    let cleaned = strip_code_fence(&answer);
+    let cleaned = extract_json_payload(&answer);
     let raw: RawProposedTask = serde_json::from_str(cleaned).ok()?;
     let prompt = raw.prompt.trim().to_string();
     if prompt.len() < 8 {
@@ -204,8 +213,22 @@ pub fn parse_proposed_task(raw_output: &str, domain: TaskDomain, task_id: String
     }
 }
 
+fn next_unique_task_id(
+    generation: u64,
+    seq: &mut usize,
+    existing_ids: &mut HashSet<String>,
+) -> String {
+    loop {
+        *seq += 1;
+        let candidate = format!("selfplay_g{generation}_{}", *seq);
+        if existing_ids.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+}
+
 /// Generates novel verifiable tasks using the active model, guarding against duplicates,
-/// eval leakage, malformed specs, and (optionally) off-frontier tasks.
+/// ID collisions, eval leakage, malformed specs, and (optionally) off-frontier tasks.
 pub fn propose_tasks(
     req: &ProposeRequest<'_>,
     inference_cfg: &InferenceConfig,
@@ -218,6 +241,13 @@ pub fn propose_tasks(
         .chain(req.existing_eval.iter())
         .map(|t| normalize_prompt(&t.prompt))
         .collect();
+    let mut existing_ids: HashSet<String> = req
+        .existing_train
+        .iter()
+        .chain(req.existing_eval.iter())
+        .map(|t| t.id.clone())
+        .collect();
+    let mut id_seq = 0usize;
     let executor = DefaultToolExecutor::default();
     let mut tasks = Vec::new();
     let mut stats = ProposeStats::default();
@@ -232,7 +262,7 @@ pub fn propose_tasks(
         let seed =
             (!req.seed_tasks.is_empty()).then(|| &req.seed_tasks[attempt % req.seed_tasks.len()]);
         let prompt = build_proposer_prompt(req.domain, seed, attempt + 1);
-        let task_id = format!("selfplay_g{}_{}", req.generation, attempt + 1);
+        let task_id = next_unique_task_id(req.generation, &mut id_seq, &mut existing_ids);
         let gen_req = GenerateRequest {
             task_id: format!("propose_{task_id}"),
             prompt,
@@ -320,5 +350,22 @@ mod tests {
 
         let no_assert = r#"{"prompt":"Write python function noop().","test_code":"print('OK')"}"#;
         assert!(parse_proposed_task(no_assert, TaskDomain::Code, "p4".into()).is_none());
+
+        let prose_wrapped =
+            "Sure, here is a task:\n```json\n{\"prompt\":\"Return JSON user profile.\",\"required_keys\":[\"name\"]}\n```\nHope this helps!";
+        let t_prose =
+            parse_proposed_task(prose_wrapped, TaskDomain::StrictIf, "p5".into()).unwrap();
+        assert_eq!(t_prose.constraints.required_keys, vec!["name"]);
+    }
+
+    #[test]
+    fn unique_task_ids_skip_existing_collisions() {
+        let mut ids: HashSet<String> = ["selfplay_g1_1", "selfplay_g1_2"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let mut seq = 0usize;
+        assert_eq!(next_unique_task_id(1, &mut seq, &mut ids), "selfplay_g1_3");
+        assert_eq!(next_unique_task_id(1, &mut seq, &mut ids), "selfplay_g1_4");
     }
 }
