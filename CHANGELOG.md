@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-23
+
+Patch release fixing multi-turn `tool_use` export loss, reflection/proposer/replay edge cases, sandbox hardening, and CI coverage.
+
+### Fixed
+- Preserved `tool_calls`, `tool_call_id`, and `name` fields in `hone-trainer` `ChatMessage` and avoided duplicating the `user` prompt after multi-turn tool transcripts during dataset export.
+- Preserved winning tool-call turns when System 2 → System 1 reflection strips draft/critique history.
+- Rotated `data.propose_per_step` across distinct domains present in `train_tasks` instead of always picking the first task's domain.
+- Diversified `ReplayBuffer` eviction by retaining the best passing response per distinct `task_id` before filling remaining slots with secondary variants.
+- Enabled real `ToolUse` task proposals (`tools` + `required_tools`), rejected trivial `assert True` code tests, and added token-Jaccard near-duplicate filtering against `eval_tasks`.
+- Fixed a potential `stdout`/`stderr` pipe deadlock in `DefaultToolExecutor::run_exec_cmd` by draining pipes concurrently on bounded threads.
+- Cleared parent environment secrets (e.g., API keys) before executing `code_sandbox` subprocesses and set `HOME`/`TMPDIR` to the sandbox tempdir with `PYTHONNOUSERSITE=1`.
+- Scaled Unsloth GRPO `max_completion_length` from `max_seq_len` (with `HONE_MAX_COMPLETION_LENGTH` override) and checked TRL config/trainer signatures defensively.
+- Verified `sha256:` `asset.digest` from the GitHub Releases API when downloading prebuilt binaries in `hone setup`.
+- Clarified in `hone rollback` output that external inference servers must be restarted to reload the reverted adapter pointer.
+
+### Added
+- Optional Linux bubblewrap isolation via `verifiers.code_sandbox.isolation` (`auto` default with safe fallback, `bwrap` strict, or `none`).
+- Expanded cloud CI with `rustdoc -D warnings`, `UNSLOTH_WORKER_PY` AST + stubbed `rft`/`dpo`/`grpo` contract tests against real `hone __score`, `install.sh` syntax/shellcheck, a full mock CLI smoke matrix, a macOS test/smoke job, and release binary smoke checks.
+
+### Changed
+- Documented `code_sandbox.isolation`, self-play review guidance, `HONE_MAX_COMPLETION_LENGTH`, and CI verification scope honestly in `README.md` and `docs/`.
+
 ## [0.1.0] - 2026-12-23
 
 First stable release of Hone.
@@ -52,7 +75,8 @@ Initial beta pre-release of Hone.
 ### Notes
 - Verified in CI using `--mock` workflows; real-hardware backend coverage is still in progress during the beta period.
 
-[Unreleased]: https://github.com/vxrn0/hone/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/vxrn0/hone/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/vxrn0/hone/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/vxrn0/hone/compare/v0.1.0-beta.2...v0.1.0
 [0.1.0-beta.2]: https://github.com/vxrn0/hone/compare/v0.1.0-beta.1...v0.1.0-beta.2
 [0.1.0-beta.1]: https://github.com/vxrn0/hone/releases/tag/v0.1.0-beta.1
