@@ -309,6 +309,15 @@ impl Default for LoopBudgetConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxIsolation {
+    #[default]
+    Auto,
+    None,
+    Bwrap,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CodeSandboxConfig {
@@ -316,6 +325,7 @@ pub struct CodeSandboxConfig {
     pub weight: f64,
     pub default_timeout_secs: u64,
     pub partial_scoring: bool,
+    pub isolation: SandboxIsolation,
 }
 
 impl Default for CodeSandboxConfig {
@@ -325,6 +335,7 @@ impl Default for CodeSandboxConfig {
             weight: 2.0,
             default_timeout_secs: 15,
             partial_scoring: true,
+            isolation: SandboxIsolation::Auto,
         }
     }
 }

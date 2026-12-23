@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
-use hone_core::config::CodeSandboxConfig;
+use hone_core::config::{CodeSandboxConfig, SandboxIsolation};
 use hone_core::types::{Rollout, SandboxApplyMode, SandboxSpec, Task, VerifierOutcome};
 use regex::Regex;
 use tempfile::TempDir;
@@ -70,7 +70,8 @@ impl CodeSandboxVerifier {
 
         if let Some(setup_cmd) = &spec.setup_cmd {
             let snapshot = snapshot_protected(root, &protected)?;
-            let setup_res = run_command_with_deadline(root, setup_cmd, deadline)?;
+            let setup_res =
+                run_command_with_deadline(root, setup_cmd, deadline, self.cfg.isolation)?;
             if setup_res.timed_out {
                 return Ok(self.outcome(0.0, false, "setup_cmd timed out", true, None));
             }
@@ -89,7 +90,8 @@ impl CodeSandboxVerifier {
             return Ok(self.outcome(0.0, false, "sandbox timed out before check_cmd", true, None));
         }
 
-        let check_res = run_command_with_deadline(root, &spec.check_cmd, deadline)?;
+        let check_res =
+            run_command_with_deadline(root, &spec.check_cmd, deadline, self.cfg.isolation)?;
         let parsed = if check_res.timed_out {
             None
         } else {
@@ -581,7 +583,111 @@ fn configure_sandbox_env(command: &mut Command, root: &Path) {
         .env("PYTHONDONTWRITEBYTECODE", "1");
 }
 
-fn run_command_with_deadline(root: &Path, cmd: &str, deadline: Instant) -> Result<CmdOutput> {
+#[cfg(target_os = "linux")]
+fn bwrap_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        Command::new("bwrap")
+            .args([
+                "--unshare-all",
+                "--die-with-parent",
+                "--ro-bind",
+                "/usr",
+                "/usr",
+                "--ro-bind-try",
+                "/bin",
+                "/bin",
+                "--ro-bind-try",
+                "/lib",
+                "/lib",
+                "--ro-bind-try",
+                "/lib64",
+                "/lib64",
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--tmpfs",
+                "/tmp",
+                "--clearenv",
+                "--setenv",
+                "PATH",
+                "/usr/bin:/bin",
+                "sh",
+                "-c",
+                "true",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn bwrap_available() -> bool {
+    false
+}
+
+fn build_sandbox_command(root: &Path, cmd: &str, isolation: SandboxIsolation) -> Result<Command> {
+    let use_bwrap = match isolation {
+        SandboxIsolation::None => false,
+        SandboxIsolation::Auto => bwrap_available(),
+        SandboxIsolation::Bwrap => {
+            if !bwrap_available() {
+                bail!("code_sandbox isolation='bwrap' requested, but usable bubblewrap (bwrap) with user namespaces is unavailable");
+            }
+            true
+        }
+    };
+
+    if use_bwrap {
+        let mut command = Command::new("bwrap");
+        command.args([
+            "--unshare-all",
+            "--die-with-parent",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--ro-bind-try",
+            "/bin",
+            "/bin",
+            "--ro-bind-try",
+            "/lib",
+            "/lib",
+            "--ro-bind-try",
+            "/lib64",
+            "/lib64",
+            "--ro-bind-try",
+            "/etc/alternatives",
+            "/etc/alternatives",
+            "--ro-bind-try",
+            "/etc/ld.so.cache",
+            "/etc/ld.so.cache",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+            "--bind",
+        ]);
+        command
+            .arg(root)
+            .args(["/work", "--chdir", "/work", "--clearenv"]);
+        let path_val =
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
+        command
+            .args(["--setenv", "PATH", &path_val])
+            .args(["--setenv", "HOME", "/work"])
+            .args(["--setenv", "TMPDIR", "/tmp"])
+            .args(["--setenv", "PYTHONNOUSERSITE", "1"])
+            .args(["--setenv", "PYTHONDONTWRITEBYTECODE", "1"])
+            .args(["sh", "-c", cmd]);
+        return Ok(command);
+    }
+
     let mut command = if cfg!(windows) {
         let mut c = Command::new("cmd");
         c.arg("/C").arg(cmd);
@@ -592,8 +698,18 @@ fn run_command_with_deadline(root: &Path, cmd: &str, deadline: Instant) -> Resul
         c
     };
     configure_sandbox_env(&mut command, root);
+    command.current_dir(root);
+    Ok(command)
+}
+
+fn run_command_with_deadline(
+    root: &Path,
+    cmd: &str,
+    deadline: Instant,
+    isolation: SandboxIsolation,
+) -> Result<CmdOutput> {
+    let mut command = build_sandbox_command(root, cmd, isolation)?;
     command
-        .current_dir(root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -902,5 +1018,29 @@ mod tests {
             envs.get("PYTHONNOUSERSITE").and_then(|v| v.to_str()),
             Some("1")
         );
+    }
+
+    #[test]
+    fn sandbox_isolation_none_and_bwrap_contract() {
+        let tmp = TempDir::new().unwrap();
+        let none_cmd = build_sandbox_command(tmp.path(), "echo ok", SandboxIsolation::None)
+            .expect("isolation=none must always succeed");
+        let _ = none_cmd;
+
+        if !bwrap_available() {
+            let err =
+                build_sandbox_command(tmp.path(), "echo ok", SandboxIsolation::Bwrap).unwrap_err();
+            assert!(err.to_string().contains("bwrap"));
+        } else {
+            let out = run_command_with_deadline(
+                tmp.path(),
+                "pwd",
+                Instant::now() + Duration::from_secs(5),
+                SandboxIsolation::Bwrap,
+            )
+            .unwrap();
+            assert!(out.success);
+            assert_eq!(out.combined.trim(), "/work");
+        }
     }
 }
