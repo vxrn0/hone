@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-23
+
+First stable release of Hone.
+
+### Fixed
+- Prevented `selfplay_g<gen>_<n>` task ID collisions across repeated `hone propose` calls within the same generation.
+- Made self-play proposer JSON extraction tolerant of prose-wrapped fenced JSON blocks.
+- Guarded `Orchestrator::run_step` against invoking trainer backends with empty batches, returning an actionable error before tearing down inference.
+
+### Changed
+- Documented adaptive frontier curriculum (`.hone/curriculum.jsonl`), System 2 → System 1 reflection (`inference.reflection_rounds`), and self-play task proposing (`hone propose`, `data.propose_per_step`) in `docs/config.md` and `docs/verifiers.md`.
+- Updated `README.md` version pinning example to `v0.1.0`.
+
 ## [0.1.0-beta.2] - 2026-12-21
 
 ### Added
@@ -39,6 +52,7 @@ Initial beta pre-release of Hone.
 ### Notes
 - Verified in CI using `--mock` workflows; real-hardware backend coverage is still in progress during the beta period.
 
-[Unreleased]: https://github.com/vxrn0/hone/compare/v0.1.0-beta.2...HEAD
+[Unreleased]: https://github.com/vxrn0/hone/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/vxrn0/hone/compare/v0.1.0-beta.2...v0.1.0
 [0.1.0-beta.2]: https://github.com/vxrn0/hone/compare/v0.1.0-beta.1...v0.1.0-beta.2
 [0.1.0-beta.1]: https://github.com/vxrn0/hone/releases/tag/v0.1.0-beta.1
