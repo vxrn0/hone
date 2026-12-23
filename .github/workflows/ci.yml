@@ -82,10 +82,32 @@ jobs:
           "$BIN" setup --config "$TMP_TOML/hone.toml" --dry-run
           "$BIN" doctor --config "$TMP_TOML/hone.toml" --json > /dev/null
 
-          # Preflight, plan, multi-step RFT run, ledger & rollback
+          # Preflight, plan (with synthetic config.json), multi-step RFT run, ledger & rollback
           "$BIN" setup --config "$TMP_YAML/hone.yaml" --dry-run
           "$BIN" doctor --config "$TMP_YAML/hone.yaml" --json > /dev/null
-          "$BIN" plan --config "$TMP_YAML/hone.yaml" --json > /dev/null
+          mkdir -p "$TMP_YAML/model"
+          cat > "$TMP_YAML/model/config.json" <<'JSON'
+          {"hidden_size":1024,"num_hidden_layers":12,"intermediate_size":2816,"vocab_size":32000,"num_attention_heads":16,"num_key_value_heads":8,"torch_dtype":"bfloat16"}
+          JSON
+          TMP_PLAN_CFG="$TMP_YAML/hone_plan.yaml"
+          python3 - "$TMP_YAML/hone.yaml" "$TMP_PLAN_CFG" "$TMP_YAML/model" <<'PY'
+          import pathlib, sys
+          lines = pathlib.Path(sys.argv[1]).read_text().splitlines()
+          out = []
+          replaced = False
+          for line in lines:
+              if line.strip().startswith("checkpoint_path:"):
+                  out.append(f"  checkpoint_path: {sys.argv[3]}")
+                  replaced = True
+              else:
+                  out.append(line)
+                  if line.strip() == "model:" and not replaced:
+                      out.append(f"  checkpoint_path: {sys.argv[3]}")
+                      replaced = True
+          pathlib.Path(sys.argv[2]).write_text("\n".join(out) + "\n")
+          PY
+          "$BIN" plan --config "$TMP_PLAN_CFG" --json > "$TMP_YAML/plan.json"
+          python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); assert p["total_model_bytes"] > 0, p' "$TMP_YAML/plan.json"
           "$BIN" run --config "$TMP_YAML/hone.yaml" --steps 2
 
           # Self-play proposer across all domains (including repeated call for ID collision check)
