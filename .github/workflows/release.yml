@@ -32,18 +32,23 @@ jobs:
   build:
     name: Build (${{ matrix.target }})
     needs: verify-tag
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            cross: false
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-          - os: macos-latest
+            cross: false
+          - os: macos-15-intel
             target: aarch64-apple-darwin
+            cross: true
           - os: macos-15-intel
             target: x86_64-apple-darwin
+            cross: false
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
@@ -60,9 +65,12 @@ jobs:
           key: release-${{ matrix.target }}
 
       - name: Build release binary
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: cargo build --release --locked --bin hone --target ${{ matrix.target }}
 
-      - name: Smoke release binary
+      - name: Smoke release binary (native)
+        if: ${{ !matrix.cross }}
         run: |
           set -euo pipefail
           BIN="target/${{ matrix.target }}/release/hone"
@@ -71,6 +79,15 @@ jobs:
           trap 'rm -rf "$TMP_DIR"' EXIT
           "$BIN" init release-smoke --mock --dir "$TMP_DIR" --output yaml --force
           "$BIN" step --config "$TMP_DIR/hone.yaml" --json > /dev/null
+
+      - name: Verify cross-built binary architecture
+        if: ${{ matrix.cross }}
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/hone"
+          file "$BIN"
+          file "$BIN" | grep -q "arm64"
+          lipo -info "$BIN" | grep -q "arm64"
 
       - name: Package archive
         run: |

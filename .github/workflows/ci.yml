@@ -259,19 +259,21 @@ jobs:
 
   macos:
     name: Tests & Smoke (macOS)
-    runs-on: macos-latest
-    timeout-minutes: 10
+    runs-on: macos-15-intel
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: macos-ci
+          key: macos-15-intel-ci
 
       - name: Run tests
         run: cargo test --workspace --locked
@@ -285,3 +287,14 @@ jobs:
           ./target/debug/hone --version
           ./target/debug/hone init demo --mock --dir "$TMP_DIR" --output yaml --force
           ./target/debug/hone step --config "$TMP_DIR/hone.yaml" --json > /dev/null
+
+      - name: Cross-build check (aarch64-apple-darwin)
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          set -euo pipefail
+          cargo build --locked --bin hone --target aarch64-apple-darwin
+          BIN="target/aarch64-apple-darwin/debug/hone"
+          file "$BIN"
+          file "$BIN" | grep -q "arm64"
+          lipo -info "$BIN" | grep -q "arm64"
