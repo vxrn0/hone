@@ -377,7 +377,10 @@ fn check_trainer_compat(
         TrainerBackend::Oumi => {
             if matches!(
                 algorithm,
-                TrainerAlgorithm::Orpo | TrainerAlgorithm::Ppo | TrainerAlgorithm::Dapo
+                TrainerAlgorithm::Grpo
+                    | TrainerAlgorithm::Orpo
+                    | TrainerAlgorithm::Ppo
+                    | TrainerAlgorithm::Dapo
             ) {
                 DoctorCheck::fail(NAME, format!("oumi does not support {algorithm:?}"), None)
             } else if hw.accelerator == AcceleratorKind::Cpu {

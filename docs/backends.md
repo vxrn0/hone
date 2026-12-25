@@ -52,7 +52,7 @@ inference:
 | `unsloth` | `rft`, `dpo`, `grpo` | Fast LoRA/QLoRA; `grpo` uses `HONE_SCORE_CMD="hone __score --config hone.yaml"` and optional `HONE_MAX_COMPLETION_LENGTH` |
 | `lorasmith` | `rft` | Pure-Rust LoRA trainer (`rft`/SFT only); ideal for CPU/Vulkan or zero-Python setups |
 | `mlx_lm_lora` | `rft` (`sft`), `dpo`, `orpo`, `grpo`, `ppo` | Apple Silicon MLX backend; adds `--load-in-4bits` for 4-bit QLoRA |
-| `oumi` | `rft` (`TRL_SFT`), `dpo` (`TRL_DPO`), `grpo` (`TRL_GRPO`) | Runs `oumi train -c ...` in isolated venv |
+| `oumi` | `rft` (`TRL_SFT`), `dpo` (`TRL_DPO`) | Runs `oumi train -c ...` in isolated venv (`text_sft_jsonl` / `text_dpo_jsonl`; `grpo` not supported yet) |
 | `verl` | `grpo`, `dapo` | Runs `python -m verl.trainer.main_ppo`; requires CUDA >= 16 GiB VRAM (>= 24 GiB recommended) |
 | `external` | Any configured algorithm | Invokes user command with `--job train_job.yaml` |
 | `mock` | Any configured algorithm | Deterministic dummy SafeTensors/GGUF adapter for CI only |

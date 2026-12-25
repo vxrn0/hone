@@ -146,9 +146,11 @@ pub fn parse_loss_from_output(output: &str, output_dir: &Path) -> (Option<f64>, 
     static RE_QUOTED_LOSS: OnceLock<Regex> = OnceLock::new();
     static RE_TRAIN_LOSS_EQ: OnceLock<Regex> = OnceLock::new();
     static RE_TRAIN_LOSS_SP: OnceLock<Regex> = OnceLock::new();
+    static RE_LOSS_SP: OnceLock<Regex> = OnceLock::new();
     static RE_LOSS_EQ: OnceLock<Regex> = OnceLock::new();
     static RE_GLOBAL_STEP: OnceLock<Regex> = OnceLock::new();
     static RE_ITER_STEP: OnceLock<Regex> = OnceLock::new();
+    static RE_STEP_FRAC: OnceLock<Regex> = OnceLock::new();
     static RE_STEP_EQ: OnceLock<Regex> = OnceLock::new();
 
     let (mut loss, mut steps) = parse_trainer_state(&output_dir.join("trainer_state.json"));
@@ -174,6 +176,8 @@ pub fn parse_loss_from_output(output: &str, output_dir: &Path) -> (Option<f64>, 
         RE_TRAIN_LOSS_SP.get_or_init(|| {
             Regex::new(r"\bTrain\s+loss\s+([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)").unwrap()
         }),
+        RE_LOSS_SP
+            .get_or_init(|| Regex::new(r"\bloss\s+([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)").unwrap()),
         RE_LOSS_EQ.get_or_init(|| {
             Regex::new(r"\bloss\s*[=:]\s*([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)").unwrap()
         }),
@@ -181,6 +185,7 @@ pub fn parse_loss_from_output(output: &str, output_dir: &Path) -> (Option<f64>, 
     let step_patterns = [
         RE_GLOBAL_STEP.get_or_init(|| Regex::new(r"\bglobal_step\s*[=:]\s*(\d+)").unwrap()),
         RE_ITER_STEP.get_or_init(|| Regex::new(r"\bIter\s+(\d+)\s*:").unwrap()),
+        RE_STEP_FRAC.get_or_init(|| Regex::new(r"\bStep\s+(\d+)/\d+\b").unwrap()),
         RE_STEP_EQ.get_or_init(|| Regex::new(r"\bstep\s*[=:]\s*(\d+)").unwrap()),
     ];
 
@@ -323,6 +328,12 @@ mod tests {
         assert_eq!(
             parse_loss_from_output(kv_log, dir.path()),
             (Some(0.1875), Some(40))
+        );
+
+        let ls_log = "Step    10/10  loss 0.432  0m00s left\n";
+        assert_eq!(
+            parse_loss_from_output(ls_log, dir.path()),
+            (Some(0.432), Some(10))
         );
 
         assert_eq!(

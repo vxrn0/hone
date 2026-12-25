@@ -27,36 +27,22 @@ pub fn build_lorasmith_args(job: &TrainJob, dataset_path: &Path) -> Result<Vec<S
         "train".to_string(),
         model_source(job),
         dataset_path.display().to_string(),
-        "--output".to_string(),
+        "--out".to_string(),
         job.output_adapter_dir.display().to_string(),
         "--rank".to_string(),
         job.lora_rank.to_string(),
-        "--alpha".to_string(),
-        job.lora_alpha.to_string(),
-        "--lr".to_string(),
+        "--learning-rate".to_string(),
         job.learning_rate.to_string(),
         "--epochs".to_string(),
         job.epochs.to_string(),
         "--batch-size".to_string(),
         job.batch_size.to_string(),
-        "--max-seq-len".to_string(),
+        "--max-len".to_string(),
         job.max_seq_len.to_string(),
     ];
 
     if job.quantization == QuantizationKind::FourBit {
         args.push("--qlora".to_string());
-    }
-    if !job.target_modules.is_empty() {
-        args.push("--target-modules".to_string());
-        args.push(job.target_modules.join(","));
-    }
-    if let Some(dir) = job
-        .resume_adapter_dir
-        .as_deref()
-        .filter(|d| d.join("adapter_config.json").is_file())
-    {
-        args.push("--resume".to_string());
-        args.push(dir.display().to_string());
     }
 
     Ok(args)
@@ -109,7 +95,7 @@ pub fn run(job: &TrainJob) -> Result<TrainMetrics> {
 mod tests {
     use std::collections::BTreeMap;
 
-    use crate::protocol::{write_atomic_bytes, TrainerBackend};
+    use crate::protocol::TrainerBackend;
 
     use super::*;
 
@@ -161,14 +147,11 @@ mod tests {
     }
 
     #[test]
-    fn builds_args_with_qlora_target_modules_and_conditional_resume() {
+    fn builds_args_matching_lorasmith_0_1_cli() {
         let dir = tempfile::tempdir().unwrap();
         let ds = dir.path().join("lorasmith_dataset.jsonl");
-        let resume_dir = dir.path().join("prev_adapter");
 
         let mut job = sample_job(dir.path(), TrainAlgorithm::Rft);
-        job.resume_adapter_dir = Some(resume_dir.clone());
-
         let args = build_lorasmith_args(&job, &ds).unwrap();
         assert_eq!(
             &args[..3],
@@ -178,23 +161,27 @@ mod tests {
                 ds.display().to_string(),
             ]
         );
-        assert!(!args.contains(&"--model".to_string()));
-        assert!(!args.contains(&"--dataset".to_string()));
-        assert!(args.contains(&"--qlora".to_string()));
         assert!(args
             .windows(2)
-            .any(|w| w == ["--target-modules", "q_proj,v_proj"]));
-        assert!(!args.contains(&"--resume".to_string()));
+            .any(|w| w == ["--out", &job.output_adapter_dir.display().to_string()]));
+        assert!(args.windows(2).any(|w| w == ["--learning-rate", "0.0002"]));
+        assert!(args.windows(2).any(|w| w == ["--max-len", "2048"]));
+        assert!(args.contains(&"--qlora".to_string()));
+        for removed in [
+            "--model",
+            "--dataset",
+            "--output",
+            "--alpha",
+            "--lr",
+            "--max-seq-len",
+            "--target-modules",
+            "--resume",
+        ] {
+            assert!(!args.contains(&removed.to_string()), "unexpected {removed}");
+        }
 
-        write_atomic_bytes(&resume_dir.join("adapter_config.json"), b"{}").unwrap();
         job.quantization = QuantizationKind::None;
-        job.target_modules.clear();
-
-        let args_resumed = build_lorasmith_args(&job, &ds).unwrap();
-        assert!(!args_resumed.contains(&"--qlora".to_string()));
-        assert!(!args_resumed.contains(&"--target-modules".to_string()));
-        assert!(args_resumed
-            .windows(2)
-            .any(|w| w == ["--resume", &resume_dir.display().to_string()]));
+        let args_full = build_lorasmith_args(&job, &ds).unwrap();
+        assert!(!args_full.contains(&"--qlora".to_string()));
     }
 }

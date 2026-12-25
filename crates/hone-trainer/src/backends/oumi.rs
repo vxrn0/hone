@@ -10,9 +10,7 @@ use crate::backends::soup::locate_adapter_dir;
 use crate::backends::{
     algorithm_name, maybe_export_gguf, model_source, parse_loss_from_output, run_command_capture,
 };
-use crate::exporters::{
-    export_dpo_jsonl, export_rft_jsonl, export_rl_prompts_jsonl, DpoFormat, SftFormat,
-};
+use crate::exporters::{export_dpo_jsonl, export_rft_jsonl, DpoFormat, SftFormat};
 use crate::protocol::{
     load_batch, write_atomic_bytes, write_metrics, QuantizationKind, TrainAlgorithm, TrainJob,
     TrainMetrics,
@@ -23,10 +21,12 @@ pub fn oumi_trainer_type(alg: TrainAlgorithm) -> Result<&'static str> {
     match alg {
         TrainAlgorithm::Rft => Ok("TRL_SFT"),
         TrainAlgorithm::Dpo => Ok("TRL_DPO"),
-        TrainAlgorithm::Grpo => Ok("TRL_GRPO"),
-        TrainAlgorithm::Orpo | TrainAlgorithm::Ppo | TrainAlgorithm::Dapo => {
+        TrainAlgorithm::Grpo
+        | TrainAlgorithm::Orpo
+        | TrainAlgorithm::Ppo
+        | TrainAlgorithm::Dapo => {
             bail!(
-                "oumi backend does not support algorithm '{:?}' (supported: rft, dpo, grpo)",
+                "oumi backend does not support algorithm '{:?}' (supported: rft, dpo; oumi 0.10 has no generic grpo_jsonl dataset)",
                 alg
             )
         }
@@ -38,9 +38,11 @@ pub fn build_oumi_config(job: &TrainJob, dataset_path: &Path) -> Result<Value> {
     let trainer_type = oumi_trainer_type(job.algorithm)?;
     let dataset_name = match job.algorithm {
         TrainAlgorithm::Rft => "text_sft_jsonl",
-        TrainAlgorithm::Dpo => "dpo_jsonl",
-        TrainAlgorithm::Grpo => "grpo_jsonl",
-        TrainAlgorithm::Orpo | TrainAlgorithm::Ppo | TrainAlgorithm::Dapo => {
+        TrainAlgorithm::Dpo => "text_dpo_jsonl",
+        TrainAlgorithm::Grpo
+        | TrainAlgorithm::Orpo
+        | TrainAlgorithm::Ppo
+        | TrainAlgorithm::Dapo => {
             unreachable!("validated by oumi_trainer_type")
         }
     };
@@ -88,8 +90,10 @@ pub fn run(job: &TrainJob) -> Result<TrainMetrics> {
     let summary = match job.algorithm {
         TrainAlgorithm::Rft => export_rft_jsonl(&batch, &dataset_path, SftFormat::ChatMl)?,
         TrainAlgorithm::Dpo => export_dpo_jsonl(&batch, &dataset_path, DpoFormat::Text, 1e-4)?,
-        TrainAlgorithm::Grpo => export_rl_prompts_jsonl(&batch, &dataset_path)?,
-        TrainAlgorithm::Orpo | TrainAlgorithm::Ppo | TrainAlgorithm::Dapo => {
+        TrainAlgorithm::Grpo
+        | TrainAlgorithm::Orpo
+        | TrainAlgorithm::Ppo
+        | TrainAlgorithm::Dapo => {
             unreachable!("validated by build_oumi_config")
         }
     };
@@ -194,18 +198,12 @@ mod tests {
         assert_eq!(dpo["training"]["trainer_type"], "TRL_DPO");
         assert_eq!(
             dpo["data"]["train"]["datasets"][0]["dataset_name"],
-            "dpo_jsonl"
+            "text_dpo_jsonl"
         );
         assert_eq!(dpo["peft"]["q_lora"], false);
 
-        let grpo = build_oumi_config(&sample_job(dir.path(), TrainAlgorithm::Grpo), &ds).unwrap();
-        assert_eq!(grpo["training"]["trainer_type"], "TRL_GRPO");
-        assert_eq!(
-            grpo["data"]["train"]["datasets"][0]["dataset_name"],
-            "grpo_jsonl"
-        );
-
         for bad in [
+            TrainAlgorithm::Grpo,
             TrainAlgorithm::Orpo,
             TrainAlgorithm::Ppo,
             TrainAlgorithm::Dapo,
