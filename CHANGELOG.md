@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-25
+
+Patch release fixing real-hardware trainer backend incompatibilities discovered against `soup-cli 0.78`, `unsloth 2026.12` / `trl 1.20`, `lorasmith 0.1.0`, and `oumi 0.10.1`, and fixing Apple Silicon CI/release builds.
+
+### Fixed
+- `soup` (`soup-cli 0.78`): emit `dpo_beta`/`orpo_beta`/`grpo_beta` instead of rejected `training.beta`, and use `data.format: chatml` for GRPO instead of invalid `grpo`.
+- `unsloth` (`unsloth 2026.12`, `trl 1.20`): import `unsloth` before `datasets`/`peft` so optimizations apply cleanly, and set explicit `num_generations` in `GRPOConfig` (with `HONE_NUM_GENERATIONS` override) to prevent silently bumping `batch_size` to 8.
+- `lorasmith` (`0.1.0`): align CLI flags to `--out`, `--learning-rate`, `--max-len` (removing non-existent flags) and parse `Step X/Y  loss Z` logs in `parse_loss_from_output`.
+- `oumi` (`0.10.1`): use registered `text_dpo_jsonl` dataset name and reject unsupported `grpo` in both `oumi` and `hone doctor`.
+
+### Changed
+- Switched macOS CI and `aarch64-apple-darwin` release builds to `macos-15-intel` with universal-SDK cross-compilation so Apple Silicon builds no longer fail on GitHub hosted arm64 runner capacity timeouts.
+
 ## [0.1.1] - 2026-12-23
 
 Patch release fixing multi-turn `tool_use` export loss, reflection/proposer/replay edge cases, sandbox hardening, and CI coverage.
@@ -75,7 +88,8 @@ Initial beta pre-release of Hone.
 ### Notes
 - Verified in CI using `--mock` workflows; real-hardware backend coverage is still in progress during the beta period.
 
-[Unreleased]: https://github.com/vxrn0/hone/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/vxrn0/hone/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/vxrn0/hone/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/vxrn0/hone/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/vxrn0/hone/compare/v0.1.0-beta.2...v0.1.0
 [0.1.0-beta.2]: https://github.com/vxrn0/hone/compare/v0.1.0-beta.1...v0.1.0-beta.2
