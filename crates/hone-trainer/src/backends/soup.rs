@@ -24,7 +24,7 @@ pub fn soup_task_spec(alg: TrainAlgorithm) -> Result<(&'static str, &'static str
         TrainAlgorithm::Rft => Ok(("sft", "chatml")),
         TrainAlgorithm::Dpo => Ok(("dpo", "dpo")),
         TrainAlgorithm::Orpo => Ok(("orpo", "dpo")),
-        TrainAlgorithm::Grpo => Ok(("grpo", "grpo")),
+        TrainAlgorithm::Grpo => Ok(("grpo", "chatml")),
         TrainAlgorithm::Ppo | TrainAlgorithm::Dapo => bail!(
             "soup backend does not support algorithm '{:?}' (supported: rft/sft, dpo, orpo, grpo)",
             alg
@@ -55,11 +55,11 @@ pub fn build_soup_config(job: &TrainJob, dataset_path: &Path) -> Result<Value> {
             "target_modules": job.target_modules,
         },
     });
-    if matches!(
-        job.algorithm,
-        TrainAlgorithm::Dpo | TrainAlgorithm::Orpo | TrainAlgorithm::Grpo
-    ) {
-        training["beta"] = json!(job.kl_beta);
+    match job.algorithm {
+        TrainAlgorithm::Dpo => training["dpo_beta"] = json!(job.kl_beta),
+        TrainAlgorithm::Orpo => training["orpo_beta"] = json!(job.kl_beta),
+        TrainAlgorithm::Grpo => training["grpo_beta"] = json!(job.kl_beta),
+        TrainAlgorithm::Rft | TrainAlgorithm::Ppo | TrainAlgorithm::Dapo => {}
     }
 
     Ok(json!({
@@ -240,13 +240,22 @@ mod tests {
         let dpo_cfg = build_soup_config(&dpo, &ds).unwrap();
         assert_eq!(dpo_cfg["task"], "dpo");
         assert_eq!(dpo_cfg["data"]["format"], "dpo");
-        assert_eq!(dpo_cfg["training"]["beta"], 0.04);
+        assert_eq!(dpo_cfg["training"]["dpo_beta"], 0.04);
+        assert!(dpo_cfg["training"].get("beta").is_none());
+
+        let orpo = sample_job(dir.path(), TrainAlgorithm::Orpo);
+        let orpo_cfg = build_soup_config(&orpo, &ds).unwrap();
+        assert_eq!(orpo_cfg["task"], "orpo");
+        assert_eq!(orpo_cfg["data"]["format"], "dpo");
+        assert_eq!(orpo_cfg["training"]["orpo_beta"], 0.04);
+        assert!(orpo_cfg["training"].get("beta").is_none());
 
         let grpo = sample_job(dir.path(), TrainAlgorithm::Grpo);
         let grpo_cfg = build_soup_config(&grpo, &ds).unwrap();
         assert_eq!(grpo_cfg["task"], "grpo");
-        assert_eq!(grpo_cfg["data"]["format"], "grpo");
-        assert_eq!(grpo_cfg["training"]["beta"], 0.04);
+        assert_eq!(grpo_cfg["data"]["format"], "chatml");
+        assert_eq!(grpo_cfg["training"]["grpo_beta"], 0.04);
+        assert!(grpo_cfg["training"].get("beta").is_none());
 
         let ppo = sample_job(dir.path(), TrainAlgorithm::Ppo);
         assert!(build_soup_config(&ppo, &ds).is_err());

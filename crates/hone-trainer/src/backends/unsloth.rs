@@ -25,9 +25,10 @@ import shlex
 import subprocess
 import sys
 
+from unsloth import FastLanguageModel
+
 from datasets import load_dataset
 from peft import PeftModel
-from unsloth import FastLanguageModel
 
 
 def main() -> None:
@@ -136,6 +137,17 @@ def main() -> None:
             max_completion_len = min(spec["max_seq_len"], max(512, spec["max_seq_len"] // 2))
         grpo_params = inspect.signature(GRPOConfig.__init__).parameters
         grpo_kwargs = dict(common_args, beta=spec["kl_beta"])
+        if "num_generations" in grpo_params:
+            raw_ng = os.environ.get("HONE_NUM_GENERATIONS", "").strip()
+            eff_bs = max(1, int(spec["batch_size"]) * int(spec["grad_accum_steps"]))
+            if raw_ng:
+                num_gens = max(2, int(raw_ng))
+            else:
+                num_gens = max(2, min(4, eff_bs))
+            grpo_kwargs["num_generations"] = num_gens
+            if eff_bs % num_gens != 0:
+                grpo_kwargs["per_device_train_batch_size"] = num_gens
+                grpo_kwargs["gradient_accumulation_steps"] = 1
         if "max_completion_length" in grpo_params:
             grpo_kwargs["max_completion_length"] = max_completion_len
         elif "max_new_tokens" in grpo_params:
