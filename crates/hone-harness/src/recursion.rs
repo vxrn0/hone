@@ -596,7 +596,8 @@ impl HarnessDriver for RecursiveHarness {
                 };
                 let used = best.edit.is_some()
                     || !base_state.system_prompt_prefix.is_empty()
-                    || !base_state.active_skill_ids.is_empty();
+                    || !base_state.active_skill_ids.is_empty()
+                    || !best.used_skill_ids.is_empty();
                 let best_score = best.score;
                 let mut state = best.state;
                 let mut roll = best.rollout;
