@@ -36,6 +36,7 @@ pub struct StepSummary {
     pub decision: GateDecision,
     pub baseline_metrics: AggregatedMetrics,
     pub candidate_metrics: AggregatedMetrics,
+    pub propose_stats: Option<crate::proposer::ProposeStats>,
 }
 
 /// Deterministically selects a rotating batch of tasks starting at index 0 on generation 1.
@@ -526,6 +527,8 @@ impl<'a> Orchestrator<'a> {
         let baseline_reports = self.ensure_baseline(&eval_tasks)?;
 
         let gen_id = self.ledger.next_generation_id()?;
+        let gen_dir = self.generation_dir(gen_id);
+        let mut propose_stats = None;
         if self.cfg.data.propose_per_step > 0 {
             let domain = select_propose_domain(&train_tasks, gen_id);
             let proposed = propose_tasks(
@@ -543,6 +546,8 @@ impl<'a> Orchestrator<'a> {
                 self.engine,
                 self.verifier,
             )?;
+            write_json_atomic(&gen_dir.join("propose_stats.json"), &proposed.stats)?;
+            propose_stats = Some(proposed.stats);
             if !proposed.tasks.is_empty() {
                 write_tasks_jsonl(&self.cfg.data.train_tasks, &proposed.tasks, true)?;
                 train_tasks.extend(proposed.tasks);
@@ -553,7 +558,6 @@ impl<'a> Orchestrator<'a> {
             .as_ref()
             .and_then(|active| active.adapter_path.clone());
 
-        let gen_dir = self.generation_dir(gen_id);
         let adapter_dir = gen_dir.join("adapter");
         let batch_path = gen_dir.join("batch_v2.json");
         let metrics_path = gen_dir.join("train_metrics.json");
@@ -664,6 +668,7 @@ impl<'a> Orchestrator<'a> {
             decision,
             baseline_metrics,
             candidate_metrics,
+            propose_stats,
         })
     }
 

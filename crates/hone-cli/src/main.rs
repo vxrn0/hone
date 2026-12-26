@@ -93,6 +93,8 @@ enum Commands {
         steps: usize,
         #[arg(long)]
         max_tasks: Option<usize>,
+        #[arg(long)]
+        json: bool,
     },
     /// Inspect active generation pointer and ledger history
     Ledger {
@@ -218,7 +220,8 @@ fn main() -> Result<()> {
             config,
             steps,
             max_tasks,
-        } => cmd_run(config.as_deref(), steps, max_tasks),
+            json,
+        } => cmd_run(config.as_deref(), steps, max_tasks, json),
         Commands::Ledger { config, json } => cmd_ledger(config.as_deref(), json),
         Commands::Rollback {
             generation,
@@ -439,7 +442,12 @@ fn cmd_step(config: Option<&Path>, max_tasks: Option<usize>, json_out: bool) -> 
     print_step_summary(&summary, json_out)
 }
 
-fn cmd_run(config: Option<&Path>, steps: usize, max_tasks: Option<usize>) -> Result<()> {
+fn cmd_run(
+    config: Option<&Path>,
+    steps: usize,
+    max_tasks: Option<usize>,
+    json_out: bool,
+) -> Result<()> {
     let (cfg, config_path) = load_config(config)?;
     let hw = detect_hardware();
     let ledger = GenerationLedger::open(&cfg.work_dir)?;
@@ -448,32 +456,47 @@ fn cmd_run(config: Option<&Path>, steps: usize, max_tasks: Option<usize>) -> Res
     let verifier = build_verifier_pipeline(&cfg.verifiers);
     let orchestrator =
         Orchestrator::new(&cfg, &hw, engine.as_ref(), &verifier)?.with_config_path(&config_path);
+    let mut payloads = Vec::with_capacity(steps);
     for _ in 0..steps {
         let summary = orchestrator.run_step(max_tasks)?;
-        print_step_summary(&summary, false)?;
+        if json_out {
+            payloads.push(step_summary_json(&summary));
+        } else {
+            print_step_summary(&summary, false)?;
+        }
+    }
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&payloads)?);
     }
     Ok(())
 }
 
+fn step_summary_json(summary: &StepSummary) -> serde_json::Value {
+    json!({
+        "generation": summary.generation,
+        "accepted": summary.accepted,
+        "curation": {
+            "batch_items": summary.curation.batch.items.len(),
+            "preferences": summary.curation.batch.preferences.len(),
+            "zero_variance_groups": summary.curation.zero_variance_groups,
+            "total_rollouts": summary.curation.total_rollouts,
+            "hard_pass_rollouts": summary.curation.hard_pass_rollouts,
+            "replay_added": summary.curation.replay_added,
+        },
+        "train_metrics": summary.train_metrics,
+        "decision": summary.decision,
+        "baseline_metrics": summary.baseline_metrics,
+        "candidate_metrics": summary.candidate_metrics,
+        "propose_stats": summary.propose_stats,
+    })
+}
+
 fn print_step_summary(summary: &StepSummary, json_out: bool) -> Result<()> {
     if json_out {
-        let payload = json!({
-            "generation": summary.generation,
-            "accepted": summary.accepted,
-            "curation": {
-                "batch_items": summary.curation.batch.items.len(),
-                "preferences": summary.curation.batch.preferences.len(),
-                "zero_variance_groups": summary.curation.zero_variance_groups,
-                "total_rollouts": summary.curation.total_rollouts,
-                "hard_pass_rollouts": summary.curation.hard_pass_rollouts,
-                "replay_added": summary.curation.replay_added,
-            },
-            "train_metrics": summary.train_metrics,
-            "decision": summary.decision,
-            "baseline_metrics": summary.baseline_metrics,
-            "candidate_metrics": summary.candidate_metrics,
-        });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&step_summary_json(summary))?
+        );
     } else {
         let status = if summary.accepted {
             "ACCEPTED"
@@ -492,6 +515,19 @@ fn print_step_summary(summary: &StepSummary, json_out: bool) -> Result<()> {
             summary.curation.batch.items.len(),
             summary.train_metrics.samples_used,
         );
+        if !summary.accepted && !summary.decision.reasons.is_empty() {
+            println!("  rejected: {}", summary.decision.reasons.join("; "));
+        }
+        if let Some(ps) = &summary.propose_stats {
+            println!(
+                "  proposed: accepted={}/{} (invalid={}, dup={}, off_frontier={})",
+                ps.accepted,
+                ps.attempted,
+                ps.dropped_invalid,
+                ps.dropped_duplicate,
+                ps.dropped_frontier
+            );
+        }
     }
     Ok(())
 }
