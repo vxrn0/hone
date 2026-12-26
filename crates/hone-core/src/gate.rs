@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
 
 use crate::config::GateConfig;
 use crate::types::{aggregate_reports, AggregatedMetrics, VerificationReport};
@@ -164,17 +166,31 @@ impl RetentionGate {
         decision
     }
 
-    /// Serializes a gate decision as pretty JSON to `path`, creating parent directories if needed.
+    /// Serializes a gate decision atomically as pretty JSON to `path`, creating parent directories if needed.
     pub fn write_report_json(decision: &GateDecision, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).with_context(|| {
-                format!("failed to create report directory {}", parent.display())
-            })?;
-        }
-        let json =
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create report directory {}", parent.display()))?;
+        let mut json =
             serde_json::to_string_pretty(decision).context("failed to serialize gate decision")?;
-        fs::write(path, json)
-            .with_context(|| format!("failed to write gate report {}", path.display()))
+        json.push('\n');
+        let mut tmp = NamedTempFile::new_in(parent)
+            .with_context(|| format!("failed to create temp file in {}", parent.display()))?;
+        tmp.write_all(json.as_bytes())
+            .with_context(|| format!("failed to write temp gate report for {}", path.display()))?;
+        tmp.as_file()
+            .sync_all()
+            .with_context(|| format!("failed to sync temp gate report for {}", path.display()))?;
+        tmp.persist(path)
+            .map_err(|e| e.error)
+            .with_context(|| format!("failed to persist gate report {}", path.display()))?;
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
     }
 }
 

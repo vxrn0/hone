@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tempfile::NamedTempFile;
 
 use crate::types::{
     ChatMessage, OutputFormat, SandboxApplyMode, SandboxSpec, Task, TaskConstraints, TaskDomain,
@@ -209,12 +211,14 @@ pub fn pull_dataset(req: &PullRequest) -> Result<PullResult> {
     })
 }
 
-/// Writes `tasks` as newline-delimited JSON, creating parent directories if needed.
+/// Writes `tasks` as newline-delimited JSON atomically, creating parent directories if needed.
 pub fn write_tasks_jsonl(path: &Path, tasks: &[Task], append: bool) -> Result<usize> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create directory {}", parent.display()))?;
-    }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create directory {}", parent.display()))?;
 
     let mut payload = if append && path.is_file() {
         let mut existing = fs::read_to_string(path)
@@ -233,8 +237,20 @@ pub fn write_tasks_jsonl(path: &Path, tasks: &[Task], append: bool) -> Result<us
         payload.push('\n');
     }
 
-    fs::write(path, payload)
-        .with_context(|| format!("failed to write tasks file {}", path.display()))?;
+    let mut tmp = NamedTempFile::new_in(parent)
+        .with_context(|| format!("failed to create temp file in {}", parent.display()))?;
+    tmp.write_all(payload.as_bytes())
+        .with_context(|| format!("failed to write temp file for {}", path.display()))?;
+    tmp.as_file()
+        .sync_all()
+        .with_context(|| format!("failed to sync temp file for {}", path.display()))?;
+    tmp.persist(path)
+        .map_err(|e| e.error)
+        .with_context(|| format!("failed to persist {}", path.display()))?;
+
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
     Ok(tasks.len())
 }
 
