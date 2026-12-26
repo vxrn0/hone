@@ -566,6 +566,7 @@ pub struct RlhfConfig {
     pub queue_path: Option<PathBuf>,
     pub resolved_path: Option<PathBuf>,
     pub mix_every_n_generations: u64,
+    pub mix_algorithm: TrainerAlgorithm,
     pub max_queue_items: usize,
     pub ambiguity_margin_max: f64,
 }
@@ -577,6 +578,7 @@ impl Default for RlhfConfig {
             queue_path: None,
             resolved_path: None,
             mix_every_n_generations: 3,
+            mix_algorithm: TrainerAlgorithm::Dpo,
             max_queue_items: 200,
             ambiguity_margin_max: 0.05,
         }
@@ -601,6 +603,12 @@ impl RlhfConfig {
     pub fn validate(&self) -> Result<()> {
         if self.mix_every_n_generations == 0 {
             bail!("config.rlhf.mix_every_n_generations must be greater than 0");
+        }
+        if !matches!(
+            self.mix_algorithm,
+            TrainerAlgorithm::Dpo | TrainerAlgorithm::Orpo
+        ) {
+            bail!("config.rlhf.mix_algorithm must be dpo or orpo");
         }
         if self.max_queue_items == 0 {
             bail!("config.rlhf.max_queue_items must be greater than 0");

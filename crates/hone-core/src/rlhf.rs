@@ -58,8 +58,35 @@ pub struct ResolvedPreference {
     pub consumed_generation: Option<u64>,
 }
 
+const MIN_JACCARD_DISTANCE: f64 = 0.15;
+
 fn normalize_ws(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn token_set(text: &str) -> HashSet<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_ascii_lowercase())
+        .collect()
+}
+
+fn jaccard_distance(a: &str, b: &str) -> f64 {
+    let ta = token_set(a);
+    let tb = token_set(b);
+    if ta.len() < 4 && tb.len() < 4 {
+        return if normalize_ws(a) == normalize_ws(b) {
+            0.0
+        } else {
+            1.0
+        };
+    }
+    let union = ta.union(&tb).count() as f64;
+    if union == 0.0 {
+        return 0.0;
+    }
+    let inter = ta.intersection(&tb).count() as f64;
+    1.0 - (inter / union)
 }
 
 fn deterministic_review_id(task_id: &str, a: &str, b: &str) -> String {
@@ -93,11 +120,8 @@ pub fn extract_ambiguous_pairs(
         if samples.len() < 2 {
             continue;
         }
-        let mut found = false;
+        let mut best: Option<(f64, ReviewQueueItem)> = None;
         for i in 0..samples.len() {
-            if found {
-                break;
-            }
             for j in (i + 1)..samples.len() {
                 let (ra, repa) = &samples[i];
                 let (rb, repb) = &samples[j];
@@ -121,23 +145,37 @@ pub fn extract_ambiguous_pairs(
                     continue;
                 };
 
-                items.push(ReviewQueueItem {
-                    id: deterministic_review_id(&task.id, &ra.raw_output, &rb.raw_output),
-                    generation,
-                    task_id: task.id.clone(),
-                    prompt: task.prompt.clone(),
-                    system_prompt: task.system_prompt.clone(),
-                    messages: task.messages.clone(),
-                    candidate_a: ra.raw_output.clone(),
-                    candidate_b: rb.raw_output.clone(),
-                    reward_a: repa.overall_reward,
-                    reward_b: repb.overall_reward,
-                    reason,
-                    created_at: now,
-                });
-                found = true;
-                break;
+                let dist = jaccard_distance(&ra.raw_output, &rb.raw_output);
+                if dist < MIN_JACCARD_DISTANCE {
+                    continue;
+                }
+
+                let replace = best
+                    .as_ref()
+                    .is_none_or(|(prev_dist, _)| dist > *prev_dist + 1e-9);
+                if replace {
+                    best = Some((
+                        dist,
+                        ReviewQueueItem {
+                            id: deterministic_review_id(&task.id, &ra.raw_output, &rb.raw_output),
+                            generation,
+                            task_id: task.id.clone(),
+                            prompt: task.prompt.clone(),
+                            system_prompt: task.system_prompt.clone(),
+                            messages: task.messages.clone(),
+                            candidate_a: ra.raw_output.clone(),
+                            candidate_b: rb.raw_output.clone(),
+                            reward_a: repa.overall_reward,
+                            reward_b: repb.overall_reward,
+                            reason,
+                            created_at: now,
+                        },
+                    ));
+                }
             }
+        }
+        if let Some((_, item)) = best {
+            items.push(item);
         }
     }
 
@@ -505,6 +543,60 @@ mod tests {
         assert_eq!(extracted.len(), 2);
         assert_eq!(extracted[0].reason, ReviewReason::TieBreak);
         assert_eq!(extracted[1].reason, ReviewReason::OpenWorld);
+    }
+
+    #[test]
+    fn filters_near_identical_twins_and_picks_most_divergent_pair() {
+        let rep = VerificationReport {
+            task_id: "t_div".into(),
+            overall_reward: 1.0,
+            hard_pass: true,
+            outcomes: vec![VerifierOutcome {
+                name: "strict_if".into(),
+                score: 1.0,
+                penalty: 0.0,
+                passed: true,
+                weight: 1.0,
+                details: String::new(),
+                metrics: BTreeMap::new(),
+            }],
+            sub_metrics: BTreeMap::new(),
+        };
+        let twin_only = (
+            sample_task("t_twin"),
+            vec![
+                (
+                    sample_rollout("t_twin", "the quick brown fox jumps over the lazy dog."),
+                    rep.clone(),
+                ),
+                (
+                    sample_rollout("t_twin", "the quick brown fox jumps over the lazy dog!"),
+                    rep.clone(),
+                ),
+            ],
+        );
+        assert!(extract_ambiguous_pairs(&[twin_only], 1, 0.05).is_empty());
+
+        let divergent = (
+            sample_task("t_div"),
+            vec![
+                (
+                    sample_rollout("t_div", "alpha beta gamma delta epsilon"),
+                    rep.clone(),
+                ),
+                (
+                    sample_rollout("t_div", "alpha beta gamma delta epsilon!"),
+                    rep.clone(),
+                ),
+                (
+                    sample_rollout("t_div", "completely distinct concise summary response"),
+                    rep,
+                ),
+            ],
+        );
+        let picked = extract_ambiguous_pairs(&[divergent], 1, 0.05);
+        assert_eq!(picked.len(), 1);
+        assert!(picked[0].candidate_b.contains("completely distinct"));
     }
 
     #[test]

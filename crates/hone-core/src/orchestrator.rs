@@ -391,6 +391,22 @@ fn collect_train_groups_tracking_skills(
     ))
 }
 
+/// Returns `true` when `backend` can execute preference-based RLHF alignment (`Dpo` or `Orpo`).
+pub fn backend_supports_preference_alg(
+    backend: TrainerBackend,
+    algorithm: TrainerAlgorithm,
+) -> bool {
+    match backend {
+        TrainerBackend::Mock | TrainerBackend::Soup | TrainerBackend::External => {
+            matches!(algorithm, TrainerAlgorithm::Dpo | TrainerAlgorithm::Orpo)
+        }
+        TrainerBackend::Unsloth | TrainerBackend::Oumi | TrainerBackend::MlxLmLora => {
+            algorithm == TrainerAlgorithm::Dpo
+        }
+        TrainerBackend::Lorasmith | TrainerBackend::Verl | TrainerBackend::Auto => false,
+    }
+}
+
 fn map_trainer_backend(backend: TrainerBackend) -> hone_trainer::TrainerBackend {
     match backend {
         TrainerBackend::Auto => hone_trainer::TrainerBackend::Auto,
@@ -880,13 +896,31 @@ impl<'a> Orchestrator<'a> {
         );
 
         let mut rlhf_consumed_ids: Vec<String> = Vec::new();
+        let mut stage2_rlhf_pairs: Vec<crate::types::PreferencePair> = Vec::new();
         let rlhf_resolved_path = self.cfg.rlhf.resolved_preferences_path(&self.cfg.work_dir);
+        let primary_consumes_prefs = matches!(
+            self.cfg.training.algorithm,
+            TrainerAlgorithm::Dpo | TrainerAlgorithm::Orpo
+        );
+        let resolved_backend = match self.cfg.training.backend {
+            TrainerBackend::Auto => self.hw.recommend_trainer_backend(),
+            explicit => explicit,
+        };
         if self.cfg.rlhf.enabled && gen_id.is_multiple_of(self.cfg.rlhf.mix_every_n_generations) {
             let store = PreferenceStore::load(&rlhf_resolved_path)?;
             let (ids, pairs) = PreferenceStore::unconsumed_preferences(&store);
             if !pairs.is_empty() {
-                curation.batch.preferences.extend(pairs);
-                rlhf_consumed_ids = ids;
+                if primary_consumes_prefs {
+                    curation.batch.preferences.extend(pairs);
+                    rlhf_consumed_ids = ids;
+                } else if backend_supports_preference_alg(
+                    resolved_backend,
+                    self.cfg.rlhf.mix_algorithm,
+                ) {
+                    // Run a Stage-2 preference alignment job after Stage-1 (never burn labels on RFT/GRPO).
+                    stage2_rlhf_pairs = pairs;
+                    rlhf_consumed_ids = ids;
+                }
             }
         }
         let rlhf_mixed = rlhf_consumed_ids.len();
@@ -921,16 +955,56 @@ impl<'a> Orchestrator<'a> {
         }
 
         self.engine.prepare_for_training()?;
-        let train_metrics = match hone_trainer::run_training_job(&job) {
-            Ok(metrics) => {
-                self.engine
-                    .resume_after_training(Some(&metrics.adapter_path))?;
-                metrics
-            }
+        let stage1_metrics = match hone_trainer::run_training_job(&job) {
+            Ok(metrics) => metrics,
             Err(err) => {
                 let _ = self.engine.resume_after_training(prev_adapter.as_deref());
                 return Err(err);
             }
+        };
+
+        let train_metrics = if !stage2_rlhf_pairs.is_empty() {
+            let rlhf_batch = crate::types::TrainBatchV2 {
+                version: 2,
+                items: Vec::new(),
+                preferences: stage2_rlhf_pairs,
+            };
+            let rlhf_batch_path = gen_dir.join("rlhf_batch_v2.json");
+            let rlhf_adapter_dir = gen_dir.join("adapter_rlhf");
+            let rlhf_metrics_path = gen_dir.join("rlhf_train_metrics.json");
+            write_batch_v2_atomic(&rlhf_batch, &rlhf_batch_path)?;
+
+            let mut rlhf_job = build_train_job(
+                self.cfg,
+                self.hw,
+                self.engine.lora_capability(),
+                &rlhf_batch_path,
+                &rlhf_adapter_dir,
+                &rlhf_metrics_path,
+                Some(stage1_metrics.adapter_path.clone()),
+            );
+            rlhf_job.algorithm = map_train_algorithm(self.cfg.rlhf.mix_algorithm);
+            if let Some(config_path) = &self.config_path {
+                inject_default_score_cmd(&mut rlhf_job, config_path);
+            }
+
+            match hone_trainer::run_training_job(&rlhf_job) {
+                Ok(mut s2) => {
+                    s2.steps += stage1_metrics.steps;
+                    s2.samples_used += stage1_metrics.samples_used;
+                    s2.duration_secs += stage1_metrics.duration_secs;
+                    self.engine.resume_after_training(Some(&s2.adapter_path))?;
+                    s2
+                }
+                Err(err) => {
+                    let _ = self.engine.resume_after_training(prev_adapter.as_deref());
+                    return Err(err);
+                }
+            }
+        } else {
+            self.engine
+                .resume_after_training(Some(&stage1_metrics.adapter_path))?;
+            stage1_metrics
         };
 
         let candidate_reports = evaluate_suite(self.cfg, &eval_tasks, self.engine, self.verifier)?;
@@ -1486,5 +1560,78 @@ mod tests {
             job.extra_env.get("HONE_SCORE_CMD").map(String::as_str),
             Some("custom-scorer")
         );
+    }
+
+    #[test]
+    fn rft_runs_stage2_rlhf_and_preserves_labels_on_rejection() {
+        let dir = TempDir::new().unwrap();
+        let train_path = dir.path().join("train.jsonl");
+        let eval_path = dir.path().join("eval.jsonl");
+        let work_dir = dir.path().join(".hone");
+        let task = make_task("t1");
+        let eval_task = make_task("e1");
+        write_tasks_jsonl(&train_path, std::slice::from_ref(&task));
+        write_tasks_jsonl(&eval_path, std::slice::from_ref(&eval_task));
+
+        let mut cfg = HoneConfig {
+            work_dir: work_dir.clone(),
+            ..Default::default()
+        };
+        cfg.data.train_tasks = train_path;
+        cfg.data.eval_tasks = eval_path;
+        cfg.data.replay_buffer_path = work_dir.join("replay.jsonl");
+        cfg.inference.backend = InferenceBackendKind::Mock;
+        cfg.inference.samples_per_task = 2;
+        cfg.training.backend = TrainerBackend::Mock;
+        cfg.training.algorithm = TrainerAlgorithm::Rft;
+        cfg.rlhf.enabled = true;
+        cfg.rlhf.mix_every_n_generations = 1;
+        cfg.rlhf.mix_algorithm = TrainerAlgorithm::Dpo;
+
+        let resolved_path = cfg.rlhf.resolved_preferences_path(&work_dir);
+        let pref = crate::rlhf::ResolvedPreference {
+            review_id: "rev_s2".into(),
+            preference: crate::types::PreferencePair {
+                task_id: "t1".into(),
+                prompt: task.prompt.clone(),
+                system_prompt: None,
+                messages: Vec::new(),
+                chosen: "<think>ok</think>{\"a\":1}".into(),
+                rejected: "bad".into(),
+                chosen_reward: 1.0,
+                rejected_reward: 0.0,
+                margin: 1.0,
+            },
+            labeler: "human".into(),
+            resolved_at: Utc::now(),
+            consumed_generation: None,
+        };
+        PreferenceStore::save_atomic(&resolved_path, &[pref]).unwrap();
+
+        let hw = test_hw();
+        let verifier = StubJsonVerifier;
+
+        // Rejected generation must NOT mark human labels as consumed.
+        let bad_engine = RegressingAfterTrainEngine::new();
+        let orch_fail = Orchestrator::new(&cfg, &hw, &bad_engine, &verifier).unwrap();
+        let s_fail = orch_fail.run_step(None).unwrap();
+        assert!(!s_fail.accepted);
+        assert!(work_dir
+            .join("generations/gen_1/rlhf_batch_v2.json")
+            .is_file());
+        assert!(work_dir
+            .join("generations/gen_1/rlhf_train_metrics.json")
+            .is_file());
+        let after_fail = PreferenceStore::load(&resolved_path).unwrap();
+        assert_eq!(after_fail[0].consumed_generation, None);
+
+        // Accepted generation marks labels consumed.
+        let good_engine = MockInferenceEngine::with_regress(None, false);
+        let orch_ok = Orchestrator::new(&cfg, &hw, &good_engine, &verifier).unwrap();
+        let s_ok = orch_ok.run_step(None).unwrap();
+        assert!(s_ok.accepted);
+        assert_eq!(s_ok.rlhf_mixed, 1);
+        let after_ok = PreferenceStore::load(&resolved_path).unwrap();
+        assert_eq!(after_ok[0].consumed_generation, Some(s_ok.generation));
     }
 }
