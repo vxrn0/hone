@@ -142,6 +142,70 @@ jobs:
             rm -rf "$TMP_MODE"
           done
 
+          # v0.2 hybrid RSI smoke (skills, harness, search strategies, think compression, async RLHF, propose evolve, rollback)
+          TMP_V2="$(mktemp -d)"
+          "$BIN" init v2demo --mock --dir "$TMP_V2" --output yaml --force
+          python3 - "$TMP_V2/hone.yaml" <<'PY'
+          import pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          txt = p.read_text()
+          # Remove default v0.2 sections before appending configured overrides.
+          skip = False
+          kept = []
+          for line in txt.splitlines():
+              if line and not line[0].isspace():
+                  skip = line.split(":", 1)[0] in {"skills", "harness", "search", "rlhf"}
+              if not skip:
+                  kept.append(line)
+          kept.append(
+              "skills:\n"
+              "  enabled: true\n"
+              "  top_k: 2\n"
+              "harness:\n"
+              "  enabled: true\n"
+              "  propose_candidates: 1\n"
+              "  promote_min_wins: 1\n"
+              "search:\n"
+              "  strategy: best_of_n\n"
+              "  best_of_n: 2\n"
+              "  branch_factor: 2\n"
+              "  mcts_simulations: 2\n"
+              "  compress_think: true\n"
+              "  max_distilled_think_tokens: 64\n"
+              "rlhf:\n"
+              "  enabled: true\n"
+              "  mix_every_n_generations: 1"
+          )
+          p.write_text("\n".join(kept) + "\n")
+          PY
+          mkdir -p "$TMP_V2/.hone"
+          cat > "$TMP_V2/.hone/review_queue.jsonl" <<'JSONL'
+          {"id":"rev_smoke","generation":0,"task_id":"train_json_1","prompt":"Return JSON","candidate_a":"<think>a</think>{\"status\":\"ok\",\"answer\":\"42\"}","candidate_b":"<think>b</think>{\"status\":\"ok\",\"answer\":\"42\"}","reward_a":1.0,"reward_b":1.0,"reason":"tie_break","created_at":"2026-12-26T00:00:00Z"}
+          JSONL
+          "$BIN" review list --config "$TMP_V2/hone.yaml" --json > "$TMP_V2/review_list.json"
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert len(d)==1 and d[0]["id"]=="rev_smoke", d' "$TMP_V2/review_list.json"
+          "$BIN" review resolve rev_smoke --choose a --labeler ci --config "$TMP_V2/hone.yaml" --json > /dev/null
+          "$BIN" step --config "$TMP_V2/hone.yaml" --json > "$TMP_V2/step_v2.json"
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["rlhf_mixed"] >= 1, d' "$TMP_V2/step_v2.json"
+          "$BIN" skills list --config "$TMP_V2/hone.yaml" --json > /dev/null
+          "$BIN" skills prune --config "$TMP_V2/hone.yaml" --json > /dev/null
+          "$BIN" harness show --config "$TMP_V2/hone.yaml" --json > /dev/null
+          "$BIN" propose --config "$TMP_V2/hone.yaml" --mode evolve --domain code --count 2 --no-filter
+          "$BIN" run --config "$TMP_V2/hone.yaml" --steps 1 --json > /dev/null
+          "$BIN" rollback 0 --config "$TMP_V2/hone.yaml"
+          "$BIN" harness reset --config "$TMP_V2/hone.yaml"
+          for strat in reflection_tree mcts; do
+            python3 - "$TMP_V2/hone.yaml" "$strat" <<'PY'
+          import pathlib, re, sys
+          p = pathlib.Path(sys.argv[1])
+          txt = re.sub(r"strategy: \w+", f"strategy: {sys.argv[2]}", p.read_text())
+          txt = txt.replace("enabled: true\n  propose_candidates", "enabled: false\n  propose_candidates")
+          p.write_text(txt)
+          PY
+            "$BIN" step --config "$TMP_V2/hone.yaml" --json > /dev/null
+          done
+          rm -rf "$TMP_V2"
+
       - name: Contract-test UNSLOTH_WORKER_PY (rft/dpo/grpo + real hone __score)
         run: |
           python3 - <<'PY'
