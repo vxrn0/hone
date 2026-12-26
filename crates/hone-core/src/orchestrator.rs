@@ -18,6 +18,7 @@ use crate::curriculum::{CurriculumTracker, CURRICULUM_FILENAME};
 use crate::dataset::write_tasks_jsonl;
 use crate::gate::{GateDecision, RetentionGate};
 use crate::hardware::HardwareProfile;
+use crate::harness_hook::{HarnessDriver, HarnessEvolutionRequest};
 use crate::inference::{run_task_rollout, DefaultToolExecutor, InferenceEngine, LoraCapability};
 use crate::ledger::{GenerationLedger, GenerationStatus, LedgerEntry};
 use crate::proposer::{propose_tasks, ProposeRequest};
@@ -497,6 +498,7 @@ pub struct Orchestrator<'a> {
     verifier: &'a dyn VerifierPipeline,
     ledger: GenerationLedger,
     config_path: Option<PathBuf>,
+    harness: Option<&'a dyn HarnessDriver>,
 }
 
 impl<'a> Orchestrator<'a> {
@@ -515,12 +517,19 @@ impl<'a> Orchestrator<'a> {
             verifier,
             ledger,
             config_path: None,
+            harness: None,
         })
     }
 
     /// Associates a resolved config file path so training jobs inherit `HONE_SCORE_CMD`.
     pub fn with_config_path(mut self, config_path: impl Into<PathBuf>) -> Self {
         self.config_path = Some(config_path.into());
+        self
+    }
+
+    /// Attaches a recursive harness driver for Harness² two-level evolution.
+    pub fn with_harness(mut self, harness: &'a dyn HarnessDriver) -> Self {
+        self.harness = Some(harness);
         self
     }
 
@@ -604,22 +613,70 @@ impl<'a> Orchestrator<'a> {
         let mut curriculum = CurriculumTracker::load(&curriculum_path)?;
         let selected_tasks = curriculum.select_batch(&train_tasks, gen_id, max_train_tasks);
         let skills_path = self.cfg.skills.resolved_library_path(&self.cfg.work_dir);
-        let mut skill_lib = if self.cfg.skills.enabled {
+        let mut skill_lib = if self.cfg.skills.enabled && self.harness.is_none() {
             Some(SkillLibrary::load(&skills_path)?)
         } else {
             None
         };
-        let groups = collect_train_groups_with_skills(
-            self.cfg,
-            &selected_tasks,
-            self.engine,
-            self.verifier,
-            skill_lib.as_ref(),
-        )?;
+        let groups = if let Some(harness) = self.harness {
+            let executor = DefaultToolExecutor::default();
+            run_parallel(
+                &selected_tasks,
+                self.cfg.inference.concurrency,
+                |_, task| {
+                    let mut samples = Vec::new();
+                    let mut reports = Vec::new();
+                    let mut sample_idx = 0usize;
+                    let max_attempts = self.cfg.inference.max_rollout_attempts.max(1);
+                    for _ in 0..max_attempts {
+                        for _ in 0..self.cfg.inference.samples_per_task {
+                            let outcome = harness.run_task_with_harness(
+                                task,
+                                self.cfg,
+                                sample_idx,
+                                self.engine,
+                                self.verifier,
+                                &executor,
+                            )?;
+                            sample_idx += 1;
+                            reports.push(outcome.report.clone());
+                            samples.push((outcome.rollout, outcome.report));
+                        }
+                        if !needs_dynamic_resample(&reports, self.cfg.training.algorithm) {
+                            break;
+                        }
+                    }
+                    Ok((task.clone(), samples))
+                },
+            )?
+        } else {
+            collect_train_groups_with_skills(
+                self.cfg,
+                &selected_tasks,
+                self.engine,
+                self.verifier,
+                skill_lib.as_ref(),
+            )?
+        };
         curriculum.record_groups(gen_id, &groups);
         curriculum.save_atomic(&curriculum_path)?;
 
-        if let Some(lib) = skill_lib.as_mut() {
+        let mut prev_harness_snap: Option<PathBuf> = None;
+        let mut prev_skills_snap: Option<PathBuf> = None;
+        if let Some(harness) = self.harness {
+            let (h_snap, s_snap) = harness.snapshot_initial(&gen_dir.join("pre_step"))?;
+            prev_harness_snap = h_snap;
+            prev_skills_snap = s_snap;
+            harness.evolve_after_generation(&HarnessEvolutionRequest {
+                generation: gen_id,
+                gen_dir: &gen_dir,
+                groups: &groups,
+                heldout_train_tasks: &train_tasks,
+                cfg: self.cfg,
+                engine: self.engine,
+                verifier: self.verifier,
+            })?;
+        } else if let Some(lib) = skill_lib.as_mut() {
             let executor = DefaultToolExecutor::default();
             let mut promoted_any = 0usize;
             for (task, samples) in &groups {
@@ -745,6 +802,10 @@ impl<'a> Orchestrator<'a> {
             self.ledger.record_generation(&entry)?;
         } else {
             self.engine.resume_after_training(prev_adapter.as_deref())?;
+            if let Some(harness) = self.harness {
+                let _ = harness
+                    .restore_snapshots(prev_harness_snap.as_deref(), prev_skills_snap.as_deref());
+            }
             let entry = LedgerEntry {
                 generation: gen_id,
                 parent_generation,

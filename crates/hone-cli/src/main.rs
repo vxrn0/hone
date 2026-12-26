@@ -25,6 +25,7 @@ use hone_core::types::{
     estimate_tokens, load_tasks_jsonl, split_think_and_answer, Rollout, Task, TaskDomain,
     VerifierPipeline,
 };
+use hone_harness::{HarnessState, RecursiveHarness};
 use hone_verifiers::build_verifier_pipeline;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -141,6 +142,11 @@ enum Commands {
         #[command(subcommand)]
         action: SkillsAction,
     },
+    /// Inspect or reset the recursive Harness² state
+    Harness {
+        #[command(subcommand)]
+        action: HarnessAction,
+    },
     /// Score completions from stdin JSON using configured verifiers
     #[command(name = "__score", hide = true)]
     Score {
@@ -210,6 +216,22 @@ enum SkillsAction {
         config: Option<PathBuf>,
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum HarnessAction {
+    /// Display the current versioned HarnessState
+    Show {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reset HarnessState back to default v0
+    Reset {
+        #[arg(long)]
+        config: Option<PathBuf>,
     },
 }
 
@@ -294,6 +316,10 @@ fn main() -> Result<()> {
             }
             SkillsAction::Prune { config, json } => cmd_skills_prune(config.as_deref(), json),
         },
+        Commands::Harness { action } => match action {
+            HarnessAction::Show { config, json } => cmd_harness_show(config.as_deref(), json),
+            HarnessAction::Reset { config } => cmd_harness_reset(config.as_deref()),
+        },
         Commands::Score { config } => cmd_score(config.as_deref()),
     }
 }
@@ -318,6 +344,7 @@ pub fn resolve_config_paths(cfg: &mut HoneConfig, config_path: &Path) {
         &mut cfg.model.inference_path,
         &mut cfg.model.adapter_dir,
         &mut cfg.skills.library_path,
+        &mut cfg.harness.state_path,
     ] {
         if let Some(path) = opt.as_mut() {
             if path.is_relative() {
@@ -480,8 +507,16 @@ fn cmd_step(config: Option<&Path>, max_tasks: Option<usize>, json_out: bool) -> 
     let active_adapter = ledger.read_active()?.and_then(|a| a.adapter_path);
     let engine = build_inference_engine(&cfg, &hw, active_adapter)?;
     let verifier = build_verifier_pipeline(&cfg.verifiers);
-    let orchestrator =
+    let harness = if cfg.harness.enabled {
+        Some(RecursiveHarness::open(&cfg)?)
+    } else {
+        None
+    };
+    let mut orchestrator =
         Orchestrator::new(&cfg, &hw, engine.as_ref(), &verifier)?.with_config_path(&config_path);
+    if let Some(h) = harness.as_ref() {
+        orchestrator = orchestrator.with_harness(h);
+    }
     let summary = orchestrator.run_step(max_tasks)?;
     print_step_summary(&summary, json_out)
 }
@@ -498,8 +533,16 @@ fn cmd_run(
     let active_adapter = ledger.read_active()?.and_then(|a| a.adapter_path);
     let engine = build_inference_engine(&cfg, &hw, active_adapter)?;
     let verifier = build_verifier_pipeline(&cfg.verifiers);
-    let orchestrator =
+    let harness = if cfg.harness.enabled {
+        Some(RecursiveHarness::open(&cfg)?)
+    } else {
+        None
+    };
+    let mut orchestrator =
         Orchestrator::new(&cfg, &hw, engine.as_ref(), &verifier)?.with_config_path(&config_path);
+    if let Some(h) = harness.as_ref() {
+        orchestrator = orchestrator.with_harness(h);
+    }
     let mut payloads = Vec::with_capacity(steps);
     for _ in 0..steps {
         let summary = orchestrator.run_step(max_tasks)?;
@@ -904,6 +947,44 @@ fn cmd_skills_prune(config: Option<&Path>, json_out: bool) -> Result<()> {
             path.display()
         );
     }
+    Ok(())
+}
+
+fn cmd_harness_show(config: Option<&Path>, json_out: bool) -> Result<()> {
+    let (cfg, _) = load_config(config)?;
+    let path = cfg.harness.resolved_state_path(&cfg.work_dir);
+    let state = HarnessState::load(&path)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&state)?);
+        return Ok(());
+    }
+    println!(
+        "HarnessState v{} (gen={}, reflection={:?}, search_candidates={})",
+        state.version,
+        state.generation,
+        state.reflection_strategy,
+        state.search_budget.max_candidates
+    );
+    println!("  path:   {}", path.display());
+    println!("  skills: {}", state.active_skill_ids.len());
+    if !state.system_prompt_prefix.trim().is_empty() {
+        println!("  prefix: {}", state.system_prompt_prefix.trim());
+    }
+    if !state.promoted_lessons.is_empty() {
+        println!("  lessons:");
+        for lesson in &state.promoted_lessons {
+            println!("    - {lesson}");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_harness_reset(config: Option<&Path>) -> Result<()> {
+    let (cfg, _) = load_config(config)?;
+    let path = cfg.harness.resolved_state_path(&cfg.work_dir);
+    let fresh = HarnessState::default();
+    fresh.save_atomic(&path)?;
+    println!("Reset harness state to v0 at {}", path.display());
     Ok(())
 }
 

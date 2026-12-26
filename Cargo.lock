@@ -452,6 +452,7 @@ dependencies = [
  "anyhow",
  "clap",
  "hone-core",
+ "hone-harness",
  "hone-verifiers",
  "serde",
  "serde_json",

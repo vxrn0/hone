@@ -14,6 +14,7 @@ clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 hone-core = { path = "../hone-core" }
+hone-harness = { path = "../hone-harness" }
 hone-verifiers = { path = "../hone-verifiers" }
 
 [dev-dependencies]
