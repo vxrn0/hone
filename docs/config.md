@@ -80,7 +80,7 @@ Tasks with `domain: tool_use` (or a non-empty `tools` array) execute an OpenAI-c
 
 Use `exec_cmd` instead of `mock_result` to run a live tool command (arguments JSON is passed on stdin, with `HONE_TOOL_NAME` and `HONE_TOOL_ARGS` in env).
 
-## Hybrid RSI Controls (`v0.2.0-beta.1`)
+## Hybrid RSI Controls (`v0.2.0-beta.2`)
 
 All `v0.2` sections are optional and default to `v0.1`-compatible behavior when omitted:
 
@@ -88,7 +88,7 @@ All `v0.2` sections are optional and default to `v0.1`-compatible behavior when 
 skills:
   enabled: false               # true enables transfer-gated episodic memory
   library_path: null           # defaults to <work_dir>/skills.jsonl
-  top_k: 3                     # max skills injected into task system prompt
+  top_k: 3                     # max skills injected (stop-word + IDF retrieval)
   max_skills: 128              # active cap before pruning
   stale_after_generations: 10  # prune unused skills older than N gens
   min_transfer_win_rate: 0.25  # prune skills with >=2 trials below this rate
@@ -98,10 +98,10 @@ harness:
   enabled: false               # true enables native Rust Harness² recursion
   state_path: null             # defaults to <work_dir>/harness_state.json
   propose_candidates: 2        # candidate edits proposed per task
-  probe_samples: 1
-  promote_min_wins: 2          # wins required to promote edit into defaults
+  probe_samples: 1             # rollouts averaged per candidate edit
+  promote_min_wins: 2          # wins required before held-out promotion gate
   use_verifier_in_probe: true  # false uses verifier-free contrastive scoring
-  distill_to_bare_model: true  # keep bare Task for weight distillation
+  distill_to_bare_model: true  # true keeps bare Task; false trains on enriched Task
 
 search:
   strategy: linear             # linear | best_of_n | reflection_tree | mcts
@@ -109,18 +109,22 @@ search:
   branch_factor: 2
   mcts_simulations: 6
   mcts_exploration_c: 1.414
-  compress_think: false        # verifier-checked <think> compression
+  compress_think: false        # model-assisted + verifier-checked <think> compression
   max_distilled_think_tokens: 256
 
 rlhf:
-  enabled: false               # true enqueues ambiguous pairs non-blockingly
+  enabled: false               # true enqueues divergent ambiguous pairs non-blockingly
   queue_path: null             # defaults to <work_dir>/review_queue.jsonl
   resolved_path: null          # defaults to <work_dir>/review_preferences.jsonl
-  mix_every_n_generations: 3   # mix unconsumed preferences into TrainBatchV2
+  mix_every_n_generations: 3   # mix unconsumed preferences every N gens
+  mix_algorithm: dpo           # dpo | orpo (Stage-2 job when primary is rft/grpo)
   max_queue_items: 200
   ambiguity_margin_max: 0.05   # max reward delta for passing tie-breaks
 ```
 
-- **No eval leakage**: The `SkillLibrary` transfer gate and `hone-harness` evolution evaluate strictly on distinct tasks from `train_tasks` (never `eval_tasks`).
+- **No eval leakage**: The `SkillLibrary` transfer gate and `hone-harness` held-out default promotion gate evaluate strictly on distinct tasks from `train_tasks` (never `eval_tasks`).
+- **Stage-2 RLHF alignment**: When `training.algorithm` does not consume preferences (e.g., `rft`, `grpo`), Hone runs a Stage-2 `rlhf.mix_algorithm` job resumed from Stage-1's adapter if the trainer backend supports it, and never marks human labels consumed on unsupported backends or rejected generations.
+- **Harness² enforcement**: `PolicyToolExecutor` enforces `ToolPolicy.max_calls` and `require_validation`; `RecursiveHarness` composes with `search.strategy` and `reflection_rounds`, averages across `probe_samples`, re-runs composed multi-edit harnesses, and calls `SkillLibrary::record_usage`.
+- **Negative sandbox anti-gaming**: Proposed `Code` tasks are executed against an empty `pass` stub and rejected (`stats.dropped_gaming`) if the test suite passes trivially.
 - **Honest greedy eval**: `evaluate_suite` always runs single-pass greedy decoding (`eval_temperature = 0.0`) with **no** search, **no** reflection, and **no** extra harness scaffolds.
 - **Generalized rollback**: `LedgerEntry` and `ActiveState` record optional `harness_state_path` and `skills_snapshot_path` fields (`#[serde(default)]`, backward compatible with `v0.1` ledgers) so rejected generations and `hone rollback` restore adapters, harness state, and skills atomically.

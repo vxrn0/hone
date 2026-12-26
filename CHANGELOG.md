@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0-beta.2] - 2026-12-26
+
+Hardening release replacing early `v0.2.0-beta.1` stubs and fixing dead fields/bypasses across `skills`, `harness`, `search`, `rlhf`, and `proposer`.
+
+### Fixed
+- **Async RLHF no longer burns labels on `rft`/`grpo`**: added `rlhf.mix_algorithm` (`dpo`/`orpo`); when the primary algorithm does not consume preferences, Hone runs a Stage-2 preference alignment job resumed from Stage-1's adapter (only on backends supporting `mix_algorithm`), and leaves labels unconsumed on unsupported backends or rejected generations.
+- **`SkillLibrary::record_usage` is now live** in both `Orchestrator` and `RecursiveHarness`, preventing actively used skills from being pruned as stale.
+- **`hone-harness` no longer bypasses `search.strategy` or ignores config/state fields**: enforced `ToolPolicy.max_calls` and `require_validation` via `PolicyToolExecutor`, honored `search_budget`, `reflection_strategy` (including `Contrastive` self-critique), `probe_samples`, and `distill_to_bare_model`, re-ran composed multi-edit harnesses when 2+ edits win, capped `system_prompt_prefix`/`promoted_lessons`, and gated default promotions on held-out `train_tasks`.
+
+### Added
+- Stop-word + IDF-weighted retrieval with Bayesian win-rate smoothing, fenced `HelperScript` formatting/extraction, and model-driven `distill_candidate_skill` in `hone-core::skills`.
+- Model-assisted `compress_think_trace_with_engine` (with verifier re-check and deterministic fallback), full multi-round reflection in `BestOfN`, and depth/branch-capped `MCTS` with varied sibling critiques.
+- Token-Jaccard divergence filtering (`>= 0.15`) and most-divergent pair selection in `rlhf::extract_ambiguous_pairs`.
+- Real negative sandbox anti-gaming check (`stats.dropped_gaming`) running generated `Code` task tests against an empty `pass` stub, plus concrete 1-line JSON examples in proposer prompts.
+
 ## [0.2.0-beta.1] - 2026-12-26
 
 First beta pre-release of Hone's `v0.2` hybrid RSI runtime, evolving both the agent harness and model weights across generations with backward-compatible `v0.1` configs and ledgers.
@@ -107,7 +122,8 @@ Initial beta pre-release of Hone.
 ### Notes
 - Verified in CI using `--mock` workflows; real-hardware backend coverage is still in progress during the beta period.
 
-[Unreleased]: https://github.com/vxrn0/hone/compare/v0.2.0-beta.1...HEAD
+[Unreleased]: https://github.com/vxrn0/hone/compare/v0.2.0-beta.2...HEAD
+[0.2.0-beta.2]: https://github.com/vxrn0/hone/compare/v0.2.0-beta.1...v0.2.0-beta.2
 [0.2.0-beta.1]: https://github.com/vxrn0/hone/compare/v0.1.2...v0.2.0-beta.1
 [0.1.2]: https://github.com/vxrn0/hone/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/vxrn0/hone/compare/v0.1.0...v0.1.1
