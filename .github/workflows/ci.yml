@@ -187,13 +187,25 @@ jobs:
           "$BIN" review resolve rev_smoke --choose a --labeler ci --config "$TMP_V2/hone.yaml" --json > /dev/null
           "$BIN" step --config "$TMP_V2/hone.yaml" --json > "$TMP_V2/step_v2.json"
           python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["rlhf_mixed"] >= 1, d' "$TMP_V2/step_v2.json"
+          test -f "$TMP_V2/.hone/generations/gen_1/rlhf_batch_v2.json"
+          test -f "$TMP_V2/.hone/generations/gen_1/rlhf_train_metrics.json"
+          python3 -c 'import json,sys; rows=[json.loads(l) for l in open(sys.argv[1]) if l.strip()]; assert rows and rows[0]["consumed_generation"] == 1, rows' "$TMP_V2/.hone/review_preferences.jsonl"
           "$BIN" skills list --config "$TMP_V2/hone.yaml" --json > /dev/null
           "$BIN" skills prune --config "$TMP_V2/hone.yaml" --json > /dev/null
           "$BIN" harness show --config "$TMP_V2/hone.yaml" --json > /dev/null
-          "$BIN" propose --config "$TMP_V2/hone.yaml" --mode evolve --domain code --count 2 --no-filter
+          PROPOSE_OUT="$("$BIN" propose --config "$TMP_V2/hone.yaml" --mode evolve --domain code --count 2 --no-filter)"
+          echo "$PROPOSE_OUT" | grep -q "gaming="
           "$BIN" run --config "$TMP_V2/hone.yaml" --steps 1 --json > /dev/null
           "$BIN" rollback 0 --config "$TMP_V2/hone.yaml"
           "$BIN" harness reset --config "$TMP_V2/hone.yaml"
+          # Verify harness + MCTS + compress_think + skills compose together without bypassing search
+          python3 - "$TMP_V2/hone.yaml" <<'PY'
+          import pathlib, re, sys
+          p = pathlib.Path(sys.argv[1])
+          txt = re.sub(r"strategy: \w+", "strategy: mcts", p.read_text())
+          p.write_text(txt)
+          PY
+          "$BIN" step --config "$TMP_V2/hone.yaml" --json > /dev/null
           for strat in reflection_tree mcts; do
             python3 - "$TMP_V2/hone.yaml" "$strat" <<'PY'
           import pathlib, re, sys
