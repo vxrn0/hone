@@ -13,6 +13,9 @@ pub struct HarnessRolloutOutcome {
     pub report: VerificationReport,
     pub used_harness: bool,
     pub winning_edit_summary: Option<String>,
+    /// The enriched task used during rollout (system prefix, skills, tool policies),
+    /// consumed by `Orchestrator` when `harness.distill_to_bare_model` is `false`.
+    pub effective_task: Option<Task>,
 }
 
 /// Inputs for harnessing-level evolution at the end of a generation.

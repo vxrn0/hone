@@ -735,6 +735,7 @@ impl<'a> Orchestrator<'a> {
                     let mut samples = Vec::new();
                     let mut reports = Vec::new();
                     let mut sample_idx = 0usize;
+                    let mut group_task = task.clone();
                     let max_attempts = self.cfg.inference.max_rollout_attempts.max(1);
                     for _ in 0..max_attempts {
                         for _ in 0..self.cfg.inference.samples_per_task {
@@ -746,6 +747,11 @@ impl<'a> Orchestrator<'a> {
                                 self.verifier,
                                 &executor,
                             )?;
+                            if !self.cfg.harness.distill_to_bare_model {
+                                if let Some(eff) = outcome.effective_task {
+                                    group_task = eff;
+                                }
+                            }
                             sample_idx += 1;
                             reports.push(outcome.report.clone());
                             samples.push((outcome.rollout, outcome.report));
@@ -754,7 +760,7 @@ impl<'a> Orchestrator<'a> {
                             break;
                         }
                     }
-                    Ok((task.clone(), samples))
+                    Ok((group_task, samples))
                 },
             )?
         } else {

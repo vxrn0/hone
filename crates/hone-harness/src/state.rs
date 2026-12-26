@@ -2,13 +2,119 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::path::Path;
+use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use hone_core::inference::ToolExecutor;
 use hone_core::skills::{format_context_block, SkillLibrary};
-use hone_core::types::Task;
+use hone_core::types::{Task, ToolCallRecord, ToolDefinition};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
+
+pub const MAX_PREFIX_LINES: usize = 6;
+pub const MAX_PREFIX_CHARS: usize = 1200;
+pub const MAX_PROMOTED_LESSONS: usize = 32;
+
+/// Tool executor wrapper that enforces [`ToolPolicy`] call caps and required-argument validation.
+pub struct PolicyToolExecutor<'a> {
+    inner: &'a dyn ToolExecutor,
+    policies: &'a BTreeMap<String, ToolPolicy>,
+    call_counts: Mutex<BTreeMap<String, usize>>,
+}
+
+impl<'a> PolicyToolExecutor<'a> {
+    pub fn new(inner: &'a dyn ToolExecutor, policies: &'a BTreeMap<String, ToolPolicy>) -> Self {
+        Self {
+            inner,
+            policies,
+            call_counts: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn total_calls(&self) -> usize {
+        self.call_counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .sum()
+    }
+}
+
+impl ToolExecutor for PolicyToolExecutor<'_> {
+    fn execute(&self, def: Option<&ToolDefinition>, call: &ToolCallRecord) -> Result<String> {
+        let policy = self
+            .policies
+            .get(&call.name)
+            .or_else(|| self.policies.get("default"));
+
+        if let Some(policy) = policy {
+            if let Some(max_calls) = policy.max_calls {
+                let count = self
+                    .call_counts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&call.name)
+                    .copied()
+                    .unwrap_or(0);
+                if count >= max_calls {
+                    return Ok(serde_json::json!({
+                        "error": format!(
+                            "tool '{}' call budget exceeded (max_calls={max_calls})",
+                            call.name
+                        )
+                    })
+                    .to_string());
+                }
+            }
+
+            if policy.require_validation {
+                let parsed = serde_json::from_str::<serde_json::Value>(&call.arguments);
+                let Ok(val) = parsed else {
+                    return Ok(serde_json::json!({
+                        "error": format!(
+                            "tool '{}' arguments must be valid JSON object",
+                            call.name
+                        )
+                    })
+                    .to_string());
+                };
+                let Some(obj) = val.as_object() else {
+                    return Ok(serde_json::json!({
+                        "error": format!(
+                            "tool '{}' arguments must be a JSON object",
+                            call.name
+                        )
+                    })
+                    .to_string());
+                };
+                if let Some(required) = def
+                    .and_then(|d| d.parameters.as_object())
+                    .and_then(|p| p.get("required"))
+                    .and_then(|r| r.as_array())
+                {
+                    for key in required.iter().filter_map(|v| v.as_str()) {
+                        if !obj.get(key).is_some_and(|v| !v.is_null()) {
+                            return Ok(serde_json::json!({
+                                "error": format!(
+                                    "tool '{}' missing required argument '{key}'",
+                                    call.name
+                                )
+                            })
+                            .to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        {
+            let mut counts = self.call_counts.lock().unwrap_or_else(|e| e.into_inner());
+            *counts.entry(call.name.clone()).or_insert(0) += 1;
+        }
+        self.inner.execute(def, call)
+    }
+}
 
 /// Per-tool policy stored inside [`HarnessState`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -188,12 +294,23 @@ impl HarnessState {
         match edit.kind {
             HarnessEditKind::SystemPromptHint => {
                 if !next.system_prompt_prefix.contains(value) {
-                    if next.system_prompt_prefix.is_empty() {
-                        next.system_prompt_prefix = value.to_string();
-                    } else {
-                        next.system_prompt_prefix.push('\n');
-                        next.system_prompt_prefix.push_str(value);
+                    let mut lines: Vec<&str> = next
+                        .system_prompt_prefix
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .collect();
+                    lines.push(value);
+                    while lines.len() > MAX_PREFIX_LINES
+                        || lines.join("\n").len() > MAX_PREFIX_CHARS
+                    {
+                        if lines.len() <= 1 {
+                            break;
+                        }
+                        lines.remove(0);
                     }
+                    let joined = lines.join("\n");
+                    next.system_prompt_prefix = joined.chars().take(MAX_PREFIX_CHARS).collect();
                 }
             }
             HarnessEditKind::AddSkill => {
@@ -226,9 +343,19 @@ impl HarnessState {
         next
     }
 
-    /// Applies this harness state (system prompt prefix, tool hints, and active/retrieved skills)
-    /// to a cloned `Task` without altering `prompt` or `messages`.
+    /// Applies this harness state to a cloned `Task` without altering `prompt` or `messages`.
     pub fn apply_to_task(&self, task: &Task, skills: &SkillLibrary, top_k: usize) -> Task {
+        self.apply_to_task_with_skill_ids(task, skills, top_k).0
+    }
+
+    /// Applies this harness state and returns `(enriched_task, injected_skill_ids)` so callers
+    /// can update `SkillLibrary::record_usage`.
+    pub fn apply_to_task_with_skill_ids(
+        &self,
+        task: &Task,
+        skills: &SkillLibrary,
+        top_k: usize,
+    ) -> (Task, Vec<String>) {
         let mut sections = Vec::new();
         if let Some(orig) = task.system_prompt.as_deref().map(str::trim) {
             if !orig.is_empty() {
@@ -247,6 +374,7 @@ impl HarnessState {
                 }
             }
         }
+        let used_skill_ids: Vec<String> = selected_skills.iter().map(|s| s.id.clone()).collect();
         let skill_block = format_context_block(&selected_skills);
         if !skill_block.is_empty() {
             sections.push(skill_block.trim_end().to_string());
@@ -254,8 +382,18 @@ impl HarnessState {
 
         let mut policy_lines = Vec::new();
         for (tool_name, policy) in &self.tool_policies {
+            let mut parts = Vec::new();
+            if let Some(max) = policy.max_calls {
+                parts.push(format!("max_calls={max}"));
+            }
+            if policy.require_validation {
+                parts.push("validate JSON arguments".to_string());
+            }
             if let Some(hint) = policy.hint.as_deref().filter(|h| !h.trim().is_empty()) {
-                policy_lines.push(format!("- {tool_name}: {}", hint.trim()));
+                parts.push(hint.trim().to_string());
+            }
+            if !parts.is_empty() {
+                policy_lines.push(format!("- {tool_name}: {}", parts.join("; ")));
             }
         }
         if !policy_lines.is_empty() {
@@ -266,6 +404,6 @@ impl HarnessState {
         if !sections.is_empty() {
             enriched.system_prompt = Some(sections.join("\n\n"));
         }
-        enriched
+        (enriched, used_skill_ids)
     }
 }

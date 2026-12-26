@@ -2,24 +2,31 @@ pub mod recursion;
 pub mod state;
 
 pub use recursion::{
-    compose_harness, evolve_defaults, probe_candidates, propose_edits,
-    score_contrastive_unverified, ProbeResult, RecursiveHarness,
+    compose_harness, effective_config_for_state, evolve_defaults, evolve_defaults_gated,
+    probe_candidates, propose_edits, score_contrastive_unverified, ProbeResult, RecursiveHarness,
 };
 pub use state::{
-    HarnessEdit, HarnessEditKind, HarnessState, ReflectionStrategy, SearchBudget, ToolPolicy,
+    HarnessEdit, HarnessEditKind, HarnessState, PolicyToolExecutor, ReflectionStrategy,
+    SearchBudget, ToolPolicy, MAX_PREFIX_CHARS, MAX_PREFIX_LINES, MAX_PROMOTED_LESSONS,
 };
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use anyhow::Result;
-    use hone_core::config::HoneConfig;
+    use hone_core::config::{HoneConfig, SearchStrategy};
+    use hone_core::harness_hook::{HarnessDriver, HarnessEvolutionRequest};
     use hone_core::inference::{
         DefaultToolExecutor, GenerateRequest, GenerateResponse, InferenceEngine, LoraCapability,
+        ToolExecutor,
     };
-    use hone_core::skills::SkillLibrary;
-    use hone_core::types::{Rollout, Task, TaskDomain, VerificationReport, VerifierPipeline};
+    use hone_core::skills::{Skill, SkillKind, SkillLibrary, SkillStatus};
+    use hone_core::types::{
+        Rollout, Task, TaskDomain, ToolCallRecord, ToolDefinition, VerificationReport,
+        VerifierPipeline,
+    };
     use tempfile::TempDir;
 
     use super::*;
@@ -101,37 +108,105 @@ mod tests {
     }
 
     #[test]
-    fn state_persists_and_restores_atomically() {
+    fn state_persists_caps_and_restores_atomically() {
         let dir = TempDir::new().unwrap();
         let active = dir.path().join("harness_state.json");
         let snap = dir.path().join("gen_0/harness_state.json");
 
         let mut s = HarnessState::default();
-        s = s.apply_edit(&HarnessEdit {
-            kind: HarnessEditKind::SystemPromptHint,
-            value: "Be exact.".to_string(),
-            target_tool: None,
-            rationale: "test".to_string(),
-        });
+        for i in 0..(MAX_PREFIX_LINES + 3) {
+            s = s.apply_edit(&HarnessEdit {
+                kind: HarnessEditKind::SystemPromptHint,
+                value: format!("Hint line {i}."),
+                target_tool: None,
+                rationale: "test".to_string(),
+            });
+        }
+        assert!(s.system_prompt_prefix.lines().count() <= MAX_PREFIX_LINES);
         s.save_atomic(&active).unwrap();
         s.snapshot_to(&snap).unwrap();
 
         let restored = HarnessState::restore_from(&snap, &active).unwrap();
-        assert_eq!(restored.system_prompt_prefix, "Be exact.");
+        assert_eq!(restored.system_prompt_prefix, s.system_prompt_prefix);
     }
 
     #[test]
-    fn propose_probe_compose_works_with_and_without_verifier() {
-        let cfg = HoneConfig::default();
+    fn policy_tool_executor_enforces_max_calls_and_required_args() {
+        let inner = DefaultToolExecutor::default();
+        let policies = BTreeMap::from([(
+            "fetch".to_string(),
+            ToolPolicy {
+                max_calls: Some(1),
+                require_validation: true,
+                hint: Some("always pass id".to_string()),
+            },
+        )]);
+        let exec = PolicyToolExecutor::new(&inner, &policies);
+        let def = ToolDefinition {
+            name: "fetch".into(),
+            description: "Fetch item".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {"id": {"type": "string"}},
+                "required": ["id"]
+            }),
+            mock_result: Some("{\"ok\":true}".into()),
+            exec_cmd: None,
+        };
+
+        let missing = exec
+            .execute(
+                Some(&def),
+                &ToolCallRecord {
+                    id: Some("c1".into()),
+                    name: "fetch".into(),
+                    arguments: "{}".into(),
+                },
+            )
+            .unwrap();
+        assert!(missing.contains("missing required argument"));
+
+        let ok = exec
+            .execute(
+                Some(&def),
+                &ToolCallRecord {
+                    id: Some("c2".into()),
+                    name: "fetch".into(),
+                    arguments: "{\"id\":\"42\"}".into(),
+                },
+            )
+            .unwrap();
+        assert!(ok.contains("\"ok\":true"));
+
+        let capped = exec
+            .execute(
+                Some(&def),
+                &ToolCallRecord {
+                    id: Some("c3".into()),
+                    name: "fetch".into(),
+                    arguments: "{\"id\":\"43\"}".into(),
+                },
+            )
+            .unwrap();
+        assert!(capped.contains("call budget exceeded"));
+        assert_eq!(exec.total_calls(), 1);
+    }
+
+    #[test]
+    fn propose_probe_compose_respects_probe_samples_and_contrastive() {
+        let mut cfg = HoneConfig::default();
+        cfg.harness.probe_samples = 2;
+        cfg.search.strategy = SearchStrategy::Mcts;
         let task = make_task("t1");
-        let base = HarnessState::default();
+        let base = HarnessState {
+            reflection_strategy: ReflectionStrategy::Contrastive,
+            ..Default::default()
+        };
         let skills = SkillLibrary::default();
         let engine = HintSensitiveEngine;
         let exec = DefaultToolExecutor::default();
 
         let edits = propose_edits(&task, &base, 2, &cfg, &engine).unwrap();
-        assert_eq!(edits.len(), 1);
-
         let verified_probes = probe_candidates(
             &task,
             &base,
@@ -157,21 +232,121 @@ mod tests {
     }
 
     #[test]
-    fn evolve_defaults_promotes_only_after_min_wins() {
-        let base = HarnessState::default();
-        let edit = HarnessEdit {
-            kind: HarnessEditKind::SystemPromptHint,
-            value: "Check schema.".to_string(),
-            target_tool: None,
-            rationale: "consistency".to_string(),
-        };
-        let (unchanged, count1) = evolve_defaults(&base, std::slice::from_ref(&edit), 2, 1);
-        assert_eq!(count1, 0);
-        assert_eq!(unchanged.version, 0);
+    fn evolve_defaults_gated_rejects_regressing_edit_and_recursive_harness_tracks_usage() {
+        struct RegressOnHintEngine {
+            calls: AtomicUsize,
+        }
+        impl InferenceEngine for RegressOnHintEngine {
+            fn name(&self) -> &str {
+                "regress_on_hint"
+            }
+            fn lora_capability(&self) -> LoraCapability {
+                LoraCapability::None
+            }
+            fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+            fn generate(&self, req: &GenerateRequest) -> Result<GenerateResponse> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let has_bad = req
+                    .system_prompt
+                    .as_deref()
+                    .is_some_and(|s| s.contains("BAD_HINT"));
+                Ok(GenerateResponse {
+                    raw_output: if has_bad {
+                        "bad".to_string()
+                    } else {
+                        "{\"ok\":true}".to_string()
+                    },
+                    tool_calls: Vec::new(),
+                    mean_logprob: None,
+                    token_ids: None,
+                    token_logprobs: None,
+                })
+            }
+        }
 
-        let (promoted, count2) = evolve_defaults(&base, &[edit.clone(), edit], 2, 2);
-        assert_eq!(count2, 1);
-        assert_eq!(promoted.version, 1);
-        assert_eq!(promoted.promoted_lessons.len(), 1);
+        let cfg = HoneConfig::default();
+        let base = HarnessState::default();
+        let bad_edit = HarnessEdit {
+            kind: HarnessEditKind::SystemPromptHint,
+            value: "BAD_HINT".to_string(),
+            target_tool: None,
+            rationale: "regresses heldout".to_string(),
+        };
+        let (kept, promoted) = evolve_defaults_gated(
+            &base,
+            &[bad_edit.clone(), bad_edit],
+            &SkillLibrary::default(),
+            &[make_task("heldout_1")],
+            &cfg,
+            1,
+            &RegressOnHintEngine {
+                calls: AtomicUsize::new(0),
+            },
+            &JsonPassVerifier,
+        )
+        .unwrap();
+        assert_eq!(promoted, 0);
+        assert_eq!(kept.version, 0);
+
+        // Verify RecursiveHarness executes composed multi-edit harness and records skill usage.
+        let dir = TempDir::new().unwrap();
+        let mut hcfg = HoneConfig {
+            work_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        hcfg.harness.enabled = true;
+        hcfg.harness.propose_candidates = 2;
+        hcfg.harness.promote_min_wins = 1;
+        hcfg.skills.enabled = true;
+        let mut lib = SkillLibrary::default();
+        lib.upsert(Skill {
+            id: "s_active".into(),
+            version: 1,
+            kind: SkillKind::Heuristic,
+            domain: Some(TaskDomain::StrictIf),
+            title: "Strict JSON".into(),
+            content: "USE_STRICT_JSON".into(),
+            tags: vec!["json".into()],
+            source_task_id: None,
+            status: SkillStatus::Active,
+            transfer_wins: 1,
+            transfer_trials: 1,
+            created_generation: 0,
+            last_used_generation: 0,
+        });
+        lib.save_atomic(&hcfg.skills.resolved_library_path(&hcfg.work_dir))
+            .unwrap();
+
+        let harness = RecursiveHarness::open(&hcfg).unwrap();
+        let task = make_task("t_compose");
+        let outcome = harness
+            .run_task_with_harness(
+                &task,
+                &hcfg,
+                0,
+                &HintSensitiveEngine,
+                &JsonPassVerifier,
+                &DefaultToolExecutor::default(),
+            )
+            .unwrap();
+        assert!(outcome.report.hard_pass);
+        assert!(outcome.effective_task.is_some());
+
+        harness
+            .evolve_after_generation(&HarnessEvolutionRequest {
+                generation: 5,
+                gen_dir: &dir.path().join("gen_5"),
+                groups: &[],
+                heldout_train_tasks: &[],
+                cfg: &hcfg,
+                engine: &HintSensitiveEngine,
+                verifier: &JsonPassVerifier,
+            })
+            .unwrap();
+        let reloaded =
+            SkillLibrary::load(&hcfg.skills.resolved_library_path(&hcfg.work_dir)).unwrap();
+        assert_eq!(reloaded.get("s_active").unwrap().last_used_generation, 5);
     }
 }
