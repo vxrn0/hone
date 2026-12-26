@@ -1,12 +1,13 @@
 use anyhow::Result;
 
-use crate::config::{HoneConfig, SearchStrategy};
-use crate::inference::{run_task_rollout, DefaultToolExecutor, InferenceEngine};
+use crate::config::{HoneConfig, InferenceConfig, SearchStrategy};
+use crate::inference::{run_task_rollout, GenerateRequest, InferenceEngine, ToolExecutor};
 use crate::orchestrator::{
     format_verifier_feedback, rebuild_clean_tool_transcript, run_rollout_with_reflection,
 };
 use crate::types::{
-    estimate_tokens, ChatMessage, Rollout, Task, VerificationReport, VerifierPipeline,
+    estimate_tokens, split_think_and_answer, ChatMessage, Rollout, Task, VerificationReport,
+    VerifierPipeline,
 };
 
 fn is_better_candidate(cand: &VerificationReport, best: &VerificationReport) -> bool {
@@ -151,13 +152,85 @@ pub fn compress_think_trace(
     }
 }
 
+/// Uses the active model to rewrite an oversized `<think>` trace into concise direct steps.
+/// Re-verifies the result, falling back to deterministic [`compress_think_trace`] or the original
+/// rollout if the rewritten trace exceeds `max_think_tokens` or regresses verification.
+pub fn compress_think_trace_with_engine(
+    task: &Task,
+    rollout: &Rollout,
+    report: &VerificationReport,
+    max_think_tokens: usize,
+    inference_cfg: &InferenceConfig,
+    engine: &dyn InferenceEngine,
+    verifier: &dyn VerifierPipeline,
+) -> (Rollout, VerificationReport) {
+    let Some(think) = rollout.think_text.as_deref() else {
+        return (rollout.clone(), report.clone());
+    };
+    if estimate_tokens(think) <= max_think_tokens {
+        return (rollout.clone(), report.clone());
+    }
+
+    let prompt = format!(
+        "Compress the reasoning trace below into at most {max_think_tokens} tokens of direct, essential steps without changing the final answer.\n\
+         Drop retries, self-corrections, and filler.\n\
+         Return ONLY <think>...</think>.\n\n\
+         <think>\n{}\n</think>",
+        think.chars().take(4000).collect::<String>()
+    );
+    let req = GenerateRequest {
+        task_id: format!("compress_think_{}", task.id),
+        prompt,
+        system_prompt: Some(
+            "You compress long reasoning traces into concise, faithful steps.".to_string(),
+        ),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        decoding: inference_cfg.decoding_for(false),
+        sample_idx: 0,
+        seed: None,
+        is_eval: false,
+    };
+
+    if let Ok(resp) = engine.generate(&req) {
+        let (parsed_think, fallback_body, unclosed) = split_think_and_answer(&resp.raw_output);
+        if !unclosed {
+            let compressed = parsed_think
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(fallback_body)
+                .trim()
+                .to_string();
+            let comp_tokens = estimate_tokens(&compressed);
+            if !compressed.is_empty()
+                && comp_tokens <= max_think_tokens
+                && comp_tokens < rollout.think_tokens
+            {
+                let mut candidate = rollout.clone();
+                candidate.raw_output =
+                    format!("<think>{compressed}</think>\n{}", rollout.answer_text);
+                candidate.think_text = Some(compressed);
+                candidate.think_tokens = comp_tokens;
+
+                let new_report = verifier.verify(task, &candidate);
+                let preserves_pass = !report.hard_pass || new_report.hard_pass;
+                let preserves_reward = new_report.overall_reward + 1e-6 >= report.overall_reward;
+                if preserves_pass && preserves_reward {
+                    return (candidate, new_report);
+                }
+            }
+        }
+    }
+
+    compress_think_trace(task, rollout, report, max_think_tokens, verifier)
+}
+
 fn run_best_of_n(
     task: &Task,
     cfg: &HoneConfig,
     sample_idx: usize,
     engine: &dyn InferenceEngine,
     verifier: &dyn VerifierPipeline,
-    executor: &DefaultToolExecutor,
+    executor: &dyn ToolExecutor,
 ) -> Result<(Rollout, VerificationReport)> {
     let n = cfg.search.best_of_n.max(1);
     let mut best_rollout =
@@ -182,33 +255,46 @@ fn run_best_of_n(
 
     if !best_report.hard_pass && cfg.inference.reflection_rounds > 0 {
         let mut messages = initial_user_messages(task);
-        let feedback = format_verifier_feedback(&best_report);
-        messages.push(ChatMessage::new(
-            "assistant",
-            best_rollout.raw_output.clone(),
-        ));
-        messages.push(ChatMessage::new("user", feedback.clone()));
-        let mut reflected_task = task.clone();
-        reflected_task.messages = messages.clone();
-        reflected_task.prompt = feedback;
-        let prefix_len = reflection_prefix_len(task, &messages);
+        let mut prev_rollout = best_rollout.clone();
+        let mut prev_report = best_report.clone();
+        let mut best_prefix_len: Option<usize> = None;
 
-        let mut cand_rollout = run_task_rollout(
-            &reflected_task,
-            &cfg.inference,
-            sample_idx.saturating_add(n * 256),
-            false,
-            engine,
-            executor,
-        )?;
-        let cand_report = verifier.verify(task, &cand_rollout);
-        if is_better_candidate(&cand_report, &best_report) {
-            cand_rollout.task_id = task.id.clone();
-            cand_rollout.prompt = task.prompt.clone();
-            cand_rollout.transcript =
-                rebuild_clean_tool_transcript(task, prefix_len, &cand_rollout.transcript);
-            best_rollout = cand_rollout;
-            best_report = cand_report;
+        for round in 1..=cfg.inference.reflection_rounds {
+            let feedback = format_verifier_feedback(&prev_report);
+            messages.push(ChatMessage::new("assistant", prev_rollout.raw_output));
+            messages.push(ChatMessage::new("user", feedback.clone()));
+            let prefix_len = reflection_prefix_len(task, &messages);
+
+            let mut reflected_task = task.clone();
+            reflected_task.messages = messages.clone();
+            reflected_task.prompt = feedback;
+
+            let cand_rollout = run_task_rollout(
+                &reflected_task,
+                &cfg.inference,
+                sample_idx.saturating_add((n + round) * 256),
+                false,
+                engine,
+                executor,
+            )?;
+            let cand_report = verifier.verify(task, &cand_rollout);
+            if is_better_candidate(&cand_report, &best_report) {
+                best_rollout = cand_rollout.clone();
+                best_report = cand_report.clone();
+                best_prefix_len = Some(prefix_len);
+            }
+            if best_report.hard_pass {
+                break;
+            }
+            prev_rollout = cand_rollout;
+            prev_report = cand_report;
+        }
+
+        if let Some(pl) = best_prefix_len {
+            best_rollout.task_id = task.id.clone();
+            best_rollout.prompt = task.prompt.clone();
+            best_rollout.transcript =
+                rebuild_clean_tool_transcript(task, pl, &best_rollout.transcript);
         }
     }
 
@@ -221,7 +307,7 @@ fn run_reflection_tree(
     sample_idx: usize,
     engine: &dyn InferenceEngine,
     verifier: &dyn VerifierPipeline,
-    executor: &DefaultToolExecutor,
+    executor: &dyn ToolExecutor,
 ) -> Result<(Rollout, VerificationReport)> {
     let max_depth = cfg.inference.reflection_rounds.max(1);
     let branch_factor = cfg.search.branch_factor.max(1);
@@ -295,6 +381,8 @@ fn run_reflection_tree(
 
 struct MctsNode {
     parent: Option<usize>,
+    depth: usize,
+    children_count: usize,
     messages: Vec<ChatMessage>,
     prefix_len: Option<usize>,
     rollout: Rollout,
@@ -318,10 +406,12 @@ fn run_mcts(
     sample_idx: usize,
     engine: &dyn InferenceEngine,
     verifier: &dyn VerifierPipeline,
-    executor: &DefaultToolExecutor,
+    executor: &dyn ToolExecutor,
 ) -> Result<(Rollout, VerificationReport)> {
     let simulations = cfg.search.mcts_simulations.max(1);
     let c = cfg.search.mcts_exploration_c.max(0.0);
+    let max_depth = cfg.inference.reflection_rounds.max(2);
+    let max_branch = cfg.search.branch_factor.max(2);
 
     let root_rollout = run_task_rollout(task, &cfg.inference, sample_idx, false, engine, executor)?;
     let root_report = verifier.verify(task, &root_rollout);
@@ -331,6 +421,8 @@ fn run_mcts(
 
     let mut nodes = vec![MctsNode {
         parent: None,
+        depth: 0,
+        children_count: 0,
         messages: initial_user_messages(task),
         prefix_len: None,
         rollout: root_rollout,
@@ -341,18 +433,33 @@ fn run_mcts(
     let mut best_idx = 0usize;
 
     for sim in 1..=simulations {
-        // Select node maximizing UCB1 relative to its parent (or root visits for root).
+        // Select an unsaturated node maximizing UCB1 relative to its parent.
         let total_visits = nodes[0].visits;
-        let selected_idx = (0..nodes.len())
-            .filter(|&i| !nodes[i].report.hard_pass)
+        let Some(selected_idx) = (0..nodes.len())
+            .filter(|&i| {
+                !nodes[i].report.hard_pass
+                    && nodes[i].depth < max_depth
+                    && nodes[i].children_count < max_branch
+            })
             .max_by(|&a, &b| {
                 let pa = nodes[a].parent.map_or(total_visits, |p| nodes[p].visits);
                 let pb = nodes[b].parent.map_or(total_visits, |p| nodes[p].visits);
                 ucb1(&nodes[a], pa, c).total_cmp(&ucb1(&nodes[b], pb, c))
             })
-            .unwrap_or(0);
+        else {
+            break;
+        };
 
-        let feedback = format_verifier_feedback(&nodes[selected_idx].report);
+        let child_num = nodes[selected_idx].children_count + 1;
+        let child_depth = nodes[selected_idx].depth + 1;
+        nodes[selected_idx].children_count = child_num;
+
+        let base_feedback = format_verifier_feedback(&nodes[selected_idx].report);
+        let feedback = if child_num == 1 {
+            format!("Attempt #{child_num} — fix these issues concisely:\n{base_feedback}")
+        } else {
+            format!("Alternative approach #{child_num} — address these failures differently:\n{base_feedback}")
+        };
         let mut child_messages = nodes[selected_idx].messages.clone();
         child_messages.push(ChatMessage::new(
             "assistant",
@@ -368,7 +475,7 @@ fn run_mcts(
         let child_rollout = run_task_rollout(
             &child_task,
             &cfg.inference,
-            sample_idx.saturating_add(sim * 512),
+            sample_idx.saturating_add(sim * 512 + child_num * 31),
             false,
             engine,
             executor,
@@ -379,6 +486,8 @@ fn run_mcts(
         let child_idx = nodes.len();
         nodes.push(MctsNode {
             parent: Some(selected_idx),
+            depth: child_depth,
+            children_count: 0,
             messages: child_messages,
             prefix_len: Some(prefix_len),
             rollout: child_rollout,
@@ -422,7 +531,7 @@ pub fn run_search_rollout(
     sample_idx: usize,
     engine: &dyn InferenceEngine,
     verifier: &dyn VerifierPipeline,
-    executor: &DefaultToolExecutor,
+    executor: &dyn ToolExecutor,
 ) -> Result<(Rollout, VerificationReport)> {
     let (rollout, report) = match cfg.search.strategy {
         SearchStrategy::Linear => {
@@ -438,11 +547,13 @@ pub fn run_search_rollout(
     };
 
     if cfg.search.compress_think && report.hard_pass {
-        Ok(compress_think_trace(
+        Ok(compress_think_trace_with_engine(
             task,
             &rollout,
             &report,
             cfg.search.max_distilled_think_tokens,
+            &cfg.inference,
+            engine,
             verifier,
         ))
     } else {
@@ -541,7 +652,7 @@ mod tests {
     #[test]
     fn best_of_n_tree_and_mcts_find_passing_solution() {
         let task = make_task();
-        let exec = DefaultToolExecutor::default();
+        let exec = crate::inference::DefaultToolExecutor::default();
         let verifier = Exact42Verifier;
 
         for strategy in [
@@ -565,6 +676,114 @@ mod tests {
             assert!(report.hard_pass, "strategy {strategy:?} should pass");
             assert_eq!(rollout.answer_text.trim(), "42");
         }
+    }
+
+    #[test]
+    fn best_of_n_runs_multiple_reflection_rounds_and_mcts_explores_depth() {
+        let task = make_task();
+        let exec = crate::inference::DefaultToolExecutor::default();
+        let verifier = Exact42Verifier;
+
+        let mut cfg = HoneConfig::default();
+        cfg.search.strategy = SearchStrategy::BestOfN;
+        cfg.search.best_of_n = 2;
+        cfg.inference.reflection_rounds = 2;
+        // 2 initial samples + round 1 fail + round 2 pass (call index 3).
+        let engine = CountingEngine {
+            pass_on_call: 3,
+            calls: AtomicUsize::new(0),
+        };
+        let (_rollout, report) =
+            run_search_rollout(&task, &cfg, 0, &engine, &verifier, &exec).unwrap();
+        assert!(report.hard_pass);
+
+        let mut mcts_cfg = HoneConfig::default();
+        mcts_cfg.search.strategy = SearchStrategy::Mcts;
+        mcts_cfg.search.branch_factor = 2;
+        mcts_cfg.search.mcts_simulations = 5;
+        mcts_cfg.inference.reflection_rounds = 2;
+        let mcts_engine = CountingEngine {
+            pass_on_call: 4,
+            calls: AtomicUsize::new(0),
+        };
+        let (_r2, rep2) =
+            run_search_rollout(&task, &mcts_cfg, 0, &mcts_engine, &verifier, &exec).unwrap();
+        assert!(rep2.hard_pass);
+    }
+
+    #[test]
+    fn compress_think_trace_with_engine_uses_model_and_falls_back() {
+        struct CompressorEngine(&'static str);
+        impl InferenceEngine for CompressorEngine {
+            fn name(&self) -> &str {
+                "compressor"
+            }
+            fn lora_capability(&self) -> LoraCapability {
+                LoraCapability::None
+            }
+            fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+            fn generate(&self, _req: &GenerateRequest) -> Result<GenerateResponse> {
+                Ok(GenerateResponse {
+                    raw_output: self.0.to_string(),
+                    tool_calls: Vec::new(),
+                    mean_logprob: None,
+                    token_ids: None,
+                    token_logprobs: None,
+                })
+            }
+        }
+
+        let task = make_task();
+        let long_think = (0..40)
+            .map(|_| "Check arithmetic step carefully")
+            .collect::<Vec<_>>()
+            .join(".\n");
+        let rollout = Rollout {
+            task_id: "s1".into(),
+            prompt: task.prompt.clone(),
+            raw_output: format!("<think>{long_think}</think>\n42"),
+            think_text: Some(long_think.clone()),
+            answer_text: "42".into(),
+            tool_calls: Vec::new(),
+            turns: 1,
+            transcript: Vec::new(),
+            think_tokens: estimate_tokens(&long_think),
+            answer_tokens: 1,
+            mean_logprob: None,
+            token_ids: None,
+            token_logprobs: None,
+        };
+        let report = Exact42Verifier.verify(&task, &rollout);
+
+        let (comp, rep) = compress_think_trace_with_engine(
+            &task,
+            &rollout,
+            &report,
+            24,
+            &InferenceConfig::default(),
+            &CompressorEngine("<think>Multiply 6 by 7 directly.</think>"),
+            &Exact42Verifier,
+        );
+        assert!(rep.hard_pass);
+        assert_eq!(
+            comp.think_text.as_deref(),
+            Some("Multiply 6 by 7 directly.")
+        );
+
+        // Invalid unclosed response falls back safely to deterministic compression.
+        let (fb, fb_rep) = compress_think_trace_with_engine(
+            &task,
+            &rollout,
+            &report,
+            24,
+            &InferenceConfig::default(),
+            &CompressorEngine("<think>broken unclosed"),
+            &Exact42Verifier,
+        );
+        assert!(fb_rep.hard_pass);
+        assert!(fb.think_tokens <= 24);
     }
 
     #[test]

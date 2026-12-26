@@ -19,7 +19,9 @@ use crate::dataset::write_tasks_jsonl;
 use crate::gate::{GateDecision, RetentionGate};
 use crate::hardware::HardwareProfile;
 use crate::harness_hook::{HarnessDriver, HarnessEvolutionRequest};
-use crate::inference::{run_task_rollout, DefaultToolExecutor, InferenceEngine, LoraCapability};
+use crate::inference::{
+    run_task_rollout, DefaultToolExecutor, InferenceEngine, LoraCapability, ToolExecutor,
+};
 use crate::ledger::{ActiveState, GenerationLedger, GenerationStatus, LedgerEntry};
 use crate::proposer::{propose_tasks, ProposeMode, ProposeRequest};
 use crate::rlhf::{extract_ambiguous_pairs, PreferenceStore, ReviewQueue};
@@ -213,7 +215,7 @@ pub fn run_rollout_with_reflection(
     sample_idx: usize,
     engine: &dyn InferenceEngine,
     verifier: &dyn VerifierPipeline,
-    executor: &DefaultToolExecutor,
+    executor: &dyn ToolExecutor,
 ) -> Result<(Rollout, VerificationReport)> {
     let mut best_rollout =
         run_task_rollout(task, &cfg.inference, sample_idx, false, engine, executor)?;
