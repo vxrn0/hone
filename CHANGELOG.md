@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0-beta.1] - 2026-12-26
+
+First beta pre-release of Hone's `v0.2` hybrid RSI runtime, evolving both the agent harness and model weights across generations with backward-compatible `v0.1` configs and ledgers.
+
+### Fixed
+- Wrote `dataset::write_tasks_jsonl` and `RetentionGate::write_report_json` atomically via temp file + `sync_all` + `persist` + directory sync.
+- Persisted `propose_stats.json` per generation, surfaced `propose_stats` and gate rejection reasons in `hone step` / `hone run`, and added `--json` to `hone run`.
+
+### Added
+- **Transfer-gated `SkillLibrary`** (`skills` config, `hone-core::skills`, `hone skills list|inspect|prune`): versioned episodic memory with lexical + domain retrieval, prompt context injection, candidate skill extraction, held-out transfer gate (zero regressions on distinct `train_tasks`), staleness/win-rate pruning, and atomic snapshots.
+- **Native Rust `hone-harness` crate** (`harness` config, `HarnessDriver` hook, `hone harness show|reset`): `HarnessState` snapshots, task-level `Propose → Probe → Compose` (supporting both verifier-guided and verifier-free contrastive probing), harnessing-level lesson promotion, and bare-model weight distillation.
+- **Multi-branch System 2 → System 1 search** (`search` config, `hone-core::search`): `best_of_n`, `reflection_tree`, and `mcts` test-time search strategies plus verifier-checked `<think>` trace compression while keeping `evaluate_suite` strictly single-pass greedy.
+- **Asynchronous rare RLHF** (`rlhf` config, `hone-core::rlhf`, `hone review list|resolve|interactive`): non-blocking `review_queue.jsonl` capture of passing tie-breaks and open-world pairs, resolved preference tracking, and periodic mix-in into `TrainBatchV2.preferences`.
+- **Proposer anti-gaming & task evolution**: rejected tautological assertions, `sys.exit`/`os._exit`/bare `except:` swallowing, builtin-only code checks, answer-echoing reasoning prompts, and `tool_use` specs without deterministic fixtures/object schemas; added `ProposeMode::Evolve`/`Mixed` and `hone propose --mode`.
+- **Generalized regression gating & rollback**: optional `harness_state_path` and `skills_snapshot_path` fields on `LedgerEntry` and `ActiveState` restored automatically on gate rejection and `hone rollback`.
+
+### Notes
+- Verified in CI via unit tests and expanded `--mock` CLI smoke matrix across Linux and macOS. Real-hardware beta validation on live GPU/ML backends is pending before `v0.2.0` stable.
+
 ## [0.1.2] - 2026-12-25
 
 Patch release fixing real-hardware trainer backend incompatibilities discovered against `soup-cli 0.78`, `unsloth 2026.12` / `trl 1.20`, `lorasmith 0.1.0`, and `oumi 0.10.1`, and fixing Apple Silicon CI/release builds.
@@ -88,7 +107,8 @@ Initial beta pre-release of Hone.
 ### Notes
 - Verified in CI using `--mock` workflows; real-hardware backend coverage is still in progress during the beta period.
 
-[Unreleased]: https://github.com/vxrn0/hone/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/vxrn0/hone/compare/v0.2.0-beta.1...HEAD
+[0.2.0-beta.1]: https://github.com/vxrn0/hone/compare/v0.1.2...v0.2.0-beta.1
 [0.1.2]: https://github.com/vxrn0/hone/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/vxrn0/hone/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/vxrn0/hone/compare/v0.1.0-beta.2...v0.1.0

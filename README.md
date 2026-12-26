@@ -51,16 +51,16 @@ flowchart TD
 | Test-time compute left on the table | Optional System 2 → System 1 reflection distillation (`inference.reflection_rounds`) verified against single-pass greedy eval |
 | Compounding regressions | Greedy eval (`temp = 0.0`), per-task diff gate, atomic JSONL lineage, and automatic rollback |
 
-## Roadmap (`v0.2.0`)
+## Hybrid RSI (`v0.2.0-beta.1`)
 
-Planned hybrid RSI expansion after `v0.1.0` (full design in [docs/v0.2-architecture.md](docs/v0.2-architecture.md)):
-- **Native Rust `hone-harness`** — two-level `Propose–Probe–Compose` + harnessing-level recursion (Harness²)
-- **Transfer-gated Skill Library** — episodic memory of reusable procedures/heuristics/scripts separate from `ReplayBuffer`
-- **Expanded System 2 → System 1 distillation** — multi-branch search (best-of-N / MCTS), `<think>` compression, and harness-to-weights distillation
-- **Asynchronous rare RLHF** — `review_queue.jsonl` + `hone review` → periodic DPO/ORPO tie-breaking every N generations
-- **Proposer & gate hardening** — test anti-gaming, task evolution, `tool_use` synthesis, and regression gating for `HarnessState` / `SkillLibrary`
+Implemented in `v0.2.0-beta.1` (opt-in via `hone.yaml`, full design in [docs/v0.2-architecture.md](docs/v0.2-architecture.md)):
+- **Native Rust `hone-harness`** (`hone harness show|reset`) — two-level `Propose–Probe–Compose` + harnessing-level recursion (Harness²)
+- **Transfer-gated Skill Library** (`hone skills list|inspect|prune`) — episodic memory of reusable procedures/heuristics/templates separate from `ReplayBuffer`
+- **Expanded System 2 → System 1 distillation** — `best_of_n`, `reflection_tree`, and `mcts` search with verifier-checked `<think>` compression and bare-model distillation
+- **Asynchronous rare RLHF** (`hone review list|resolve|interactive`) — non-blocking `review_queue.jsonl` → periodic DPO/ORPO mix-in every N generations
+- **Proposer & gate hardening** — anti-gaming checks, task evolution (`hone propose --mode evolve|mixed`), stricter `tool_use` synthesis, and generalized snapshot rollback for `HarnessState` / `SkillLibrary`
 
-Target milestone after `v0.2.0`: recursive self-improvement run on **Inkling 2 mini**.
+Next milestone before `v0.2.0` stable: real-hardware beta validation, then recursive self-improvement run on **Inkling 2 mini**.
 
 ## Architecture
 
@@ -78,7 +78,7 @@ Prebuilt binaries for Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`):
 curl -fsSL https://raw.githubusercontent.com/vxrn0/hone/main/install.sh | sh
 ```
 
-Optional env vars: `HONE_VERSION=v0.1.2` (pin a version) and `HONE_INSTALL_DIR=/usr/local/bin` (default: `~/.local/bin`).
+Optional env vars: `HONE_VERSION=v0.2.0-beta.1` (pin a version) and `HONE_INSTALL_DIR=/usr/local/bin` (default: `~/.local/bin`).
 
 From source:
 
