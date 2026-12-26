@@ -2,7 +2,7 @@ mod starter;
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -18,6 +18,7 @@ use hone_core::inference::build_inference_engine;
 use hone_core::ledger::GenerationLedger;
 use hone_core::orchestrator::{Orchestrator, StepSummary};
 use hone_core::proposer::{propose_tasks, ProposeRequest};
+use hone_core::rlhf::{ReviewChoice, ReviewQueue};
 use hone_core::setup::{build_setup_plan, execute_setup_plan};
 use hone_core::skills::SkillLibrary;
 use hone_core::tiering::plan_memory_tiers;
@@ -147,6 +148,11 @@ enum Commands {
         #[command(subcommand)]
         action: HarnessAction,
     },
+    /// Inspect or label ambiguous pairs in the async RLHF review queue
+    Review {
+        #[command(subcommand)]
+        action: ReviewAction,
+    },
     /// Score completions from stdin JSON using configured verifiers
     #[command(name = "__score", hide = true)]
     Score {
@@ -235,6 +241,36 @@ enum HarnessAction {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum ReviewAction {
+    /// List pending pairs waiting for human review
+    List {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Resolve a pending review pair non-interactively
+    Resolve {
+        id: String,
+        #[arg(long)]
+        choose: String,
+        #[arg(long, default_value = "human")]
+        labeler: String,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Interactively label pending pairs from stdin
+    Interactive {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long, default_value = "human")]
+        labeler: String,
+    },
+}
+
 #[derive(Debug, Deserialize)]
 struct ScoreRequest {
     items: Vec<ScoreItem>,
@@ -320,6 +356,19 @@ fn main() -> Result<()> {
             HarnessAction::Show { config, json } => cmd_harness_show(config.as_deref(), json),
             HarnessAction::Reset { config } => cmd_harness_reset(config.as_deref()),
         },
+        Commands::Review { action } => match action {
+            ReviewAction::List { config, json } => cmd_review_list(config.as_deref(), json),
+            ReviewAction::Resolve {
+                id,
+                choose,
+                labeler,
+                config,
+                json,
+            } => cmd_review_resolve(&id, &choose, &labeler, config.as_deref(), json),
+            ReviewAction::Interactive { config, labeler } => {
+                cmd_review_interactive(config.as_deref(), &labeler)
+            }
+        },
         Commands::Score { config } => cmd_score(config.as_deref()),
     }
 }
@@ -345,6 +394,8 @@ pub fn resolve_config_paths(cfg: &mut HoneConfig, config_path: &Path) {
         &mut cfg.model.adapter_dir,
         &mut cfg.skills.library_path,
         &mut cfg.harness.state_path,
+        &mut cfg.rlhf.queue_path,
+        &mut cfg.rlhf.resolved_path,
     ] {
         if let Some(path) = opt.as_mut() {
             if path.is_relative() {
@@ -575,6 +626,8 @@ fn step_summary_json(summary: &StepSummary) -> serde_json::Value {
         "baseline_metrics": summary.baseline_metrics,
         "candidate_metrics": summary.candidate_metrics,
         "propose_stats": summary.propose_stats,
+        "rlhf_enqueued": summary.rlhf_enqueued,
+        "rlhf_mixed": summary.rlhf_mixed,
     })
 }
 
@@ -613,6 +666,12 @@ fn print_step_summary(summary: &StepSummary, json_out: bool) -> Result<()> {
                 ps.dropped_invalid,
                 ps.dropped_duplicate,
                 ps.dropped_frontier
+            );
+        }
+        if summary.rlhf_enqueued > 0 || summary.rlhf_mixed > 0 {
+            println!(
+                "  rlhf:     enqueued={}, mixed={}",
+                summary.rlhf_enqueued, summary.rlhf_mixed
             );
         }
     }
@@ -985,6 +1044,122 @@ fn cmd_harness_reset(config: Option<&Path>) -> Result<()> {
     let fresh = HarnessState::default();
     fresh.save_atomic(&path)?;
     println!("Reset harness state to v0 at {}", path.display());
+    Ok(())
+}
+
+fn parse_review_choice(raw: &str) -> Result<ReviewChoice> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "a" => Ok(ReviewChoice::A),
+        "b" => Ok(ReviewChoice::B),
+        "s" | "skip" => Ok(ReviewChoice::Skip),
+        other => bail!("invalid --choose '{other}'; expected a, b, or skip"),
+    }
+}
+
+fn cmd_review_list(config: Option<&Path>, json_out: bool) -> Result<()> {
+    let (cfg, _) = load_config(config)?;
+    let q_path = cfg.rlhf.resolved_queue_path(&cfg.work_dir);
+    let items = ReviewQueue::load(&q_path)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&items)?);
+        return Ok(());
+    }
+    if items.is_empty() {
+        println!("No pending review items in {}.", q_path.display());
+        return Ok(());
+    }
+    for item in items {
+        println!(
+            "  {} [gen {} / {:?}] task={} rewards=({:.3}, {:.3})",
+            item.id, item.generation, item.reason, item.task_id, item.reward_a, item.reward_b
+        );
+    }
+    Ok(())
+}
+
+fn cmd_review_resolve(
+    id: &str,
+    choose: &str,
+    labeler: &str,
+    config: Option<&Path>,
+    json_out: bool,
+) -> Result<()> {
+    let (cfg, _) = load_config(config)?;
+    let q_path = cfg.rlhf.resolved_queue_path(&cfg.work_dir);
+    let r_path = cfg.rlhf.resolved_preferences_path(&cfg.work_dir);
+    let choice = parse_review_choice(choose)?;
+    let resolved = ReviewQueue::resolve_item(&q_path, &r_path, id, choice, labeler)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "review_id": id,
+                "choice": choice,
+                "resolved": resolved,
+            }))?
+        );
+    } else if resolved.is_some() {
+        println!("Resolved {id} ({choice:?}) -> {}", r_path.display());
+    } else {
+        println!("Skipped {id}.");
+    }
+    Ok(())
+}
+
+fn cmd_review_interactive(config: Option<&Path>, labeler: &str) -> Result<()> {
+    let (cfg, _) = load_config(config)?;
+    let q_path = cfg.rlhf.resolved_queue_path(&cfg.work_dir);
+    let r_path = cfg.rlhf.resolved_preferences_path(&cfg.work_dir);
+    let items = ReviewQueue::load(&q_path)?;
+    if items.is_empty() {
+        println!("No pending review items in {}.", q_path.display());
+        return Ok(());
+    }
+    let stdin = io::stdin();
+    let mut handle = stdin.lock();
+    let mut line = String::new();
+    let mut resolved_count = 0usize;
+    for item in items {
+        println!(
+            "\n=== {} (task={}, reason={:?}) ===",
+            item.id, item.task_id, item.reason
+        );
+        println!("Prompt: {}", item.prompt);
+        println!(
+            "--- [A] (reward={:.3}) ---\n{}",
+            item.reward_a, item.candidate_a
+        );
+        println!(
+            "--- [B] (reward={:.3}) ---\n{}",
+            item.reward_b, item.candidate_b
+        );
+        print!("Choose [a]/[b]/[s]kip/[q]uit: ");
+        io::stdout().flush()?;
+        line.clear();
+        if handle.read_line(&mut line)? == 0 {
+            break;
+        }
+        let input = line.trim().to_ascii_lowercase();
+        if input == "q" || input == "quit" {
+            break;
+        }
+        let choice = match input.as_str() {
+            "a" => ReviewChoice::A,
+            "b" => ReviewChoice::B,
+            "s" | "skip" | "" => ReviewChoice::Skip,
+            other => {
+                println!("Unrecognized choice '{other}', skipping.");
+                continue;
+            }
+        };
+        if ReviewQueue::resolve_item(&q_path, &r_path, &item.id, choice, labeler)?.is_some() {
+            resolved_count += 1;
+        }
+    }
+    println!(
+        "Saved {resolved_count} labeled preference(s) to {}.",
+        r_path.display()
+    );
     Ok(())
 }
 

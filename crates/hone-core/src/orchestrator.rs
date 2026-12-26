@@ -22,6 +22,7 @@ use crate::harness_hook::{HarnessDriver, HarnessEvolutionRequest};
 use crate::inference::{run_task_rollout, DefaultToolExecutor, InferenceEngine, LoraCapability};
 use crate::ledger::{GenerationLedger, GenerationStatus, LedgerEntry};
 use crate::proposer::{propose_tasks, ProposeRequest};
+use crate::rlhf::{extract_ambiguous_pairs, PreferenceStore, ReviewQueue};
 use crate::search::run_search_rollout;
 use crate::setup::RuntimeManager;
 use crate::skills::{
@@ -43,6 +44,8 @@ pub struct StepSummary {
     pub baseline_metrics: AggregatedMetrics,
     pub candidate_metrics: AggregatedMetrics,
     pub propose_stats: Option<crate::proposer::ProposeStats>,
+    pub rlhf_enqueued: usize,
+    pub rlhf_mixed: usize,
 }
 
 /// Deterministically selects a rotating batch of tasks starting at index 0 on generation 1.
@@ -727,14 +730,36 @@ impl<'a> Orchestrator<'a> {
             lib.snapshot_to(&gen_dir.join("skills_snapshot.jsonl"))?;
         }
 
+        let rlhf_enqueued = if self.cfg.rlhf.enabled {
+            let queue_path = self.cfg.rlhf.resolved_queue_path(&self.cfg.work_dir);
+            let ambiguous =
+                extract_ambiguous_pairs(&groups, gen_id, self.cfg.rlhf.ambiguity_margin_max);
+            ReviewQueue::enqueue_atomic(&queue_path, &ambiguous, self.cfg.rlhf.max_queue_items)?
+        } else {
+            0
+        };
+
         let replay_pool = ReplayBuffer::load(&self.cfg.data.replay_buffer_path)?;
-        let curation = curate_batch_v2(
+        let mut curation = curate_batch_v2(
             &groups,
             self.cfg.training.algorithm,
             &replay_pool,
             self.cfg.data.replay_ratio,
             gen_id,
         );
+
+        let mut rlhf_consumed_ids: Vec<String> = Vec::new();
+        let rlhf_resolved_path = self.cfg.rlhf.resolved_preferences_path(&self.cfg.work_dir);
+        if self.cfg.rlhf.enabled && gen_id.is_multiple_of(self.cfg.rlhf.mix_every_n_generations) {
+            let store = PreferenceStore::load(&rlhf_resolved_path)?;
+            let (ids, pairs) = PreferenceStore::unconsumed_preferences(&store);
+            if !pairs.is_empty() {
+                curation.batch.preferences.extend(pairs);
+                rlhf_consumed_ids = ids;
+            }
+        }
+        let rlhf_mixed = rlhf_consumed_ids.len();
+
         write_batch_v2_atomic(&curation.batch, &batch_path)?;
         ReplayBuffer::append_passing(
             &self.cfg.data.replay_buffer_path,
@@ -801,6 +826,9 @@ impl<'a> Orchestrator<'a> {
                 timestamp: Utc::now(),
             };
             self.ledger.record_generation(&entry)?;
+            if !rlhf_consumed_ids.is_empty() {
+                PreferenceStore::mark_consumed(&rlhf_resolved_path, &rlhf_consumed_ids, gen_id)?;
+            }
         } else {
             self.engine.resume_after_training(prev_adapter.as_deref())?;
             if let Some(harness) = self.harness {
@@ -829,6 +857,8 @@ impl<'a> Orchestrator<'a> {
             baseline_metrics,
             candidate_metrics,
             propose_stats,
+            rlhf_enqueued,
+            rlhf_mixed,
         })
     }
 
