@@ -10,6 +10,7 @@ pub mod inference;
 pub mod ledger;
 pub mod orchestrator;
 pub mod proposer;
+pub mod search;
 pub mod setup;
 pub mod skills;
 pub mod tiering;

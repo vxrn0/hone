@@ -22,6 +22,7 @@ use crate::harness_hook::{HarnessDriver, HarnessEvolutionRequest};
 use crate::inference::{run_task_rollout, DefaultToolExecutor, InferenceEngine, LoraCapability};
 use crate::ledger::{GenerationLedger, GenerationStatus, LedgerEntry};
 use crate::proposer::{propose_tasks, ProposeRequest};
+use crate::search::run_search_rollout;
 use crate::setup::RuntimeManager;
 use crate::skills::{
     evaluate_transfer_gate, extract_candidate_skill, inject_skills_into_task, SkillLibrary,
@@ -149,7 +150,7 @@ pub fn format_verifier_feedback(report: &VerificationReport) -> String {
     }
 }
 
-fn rebuild_clean_tool_transcript(
+pub(crate) fn rebuild_clean_tool_transcript(
     task: &Task,
     prompt_len: usize,
     reflected_transcript: &[ChatMessage],
@@ -329,7 +330,7 @@ pub fn collect_train_groups_with_skills(
 
         for _ in 0..max_attempts {
             for _ in 0..cfg.inference.samples_per_task {
-                let (mut rollout, report) = run_rollout_with_reflection(
+                let (mut rollout, report) = run_search_rollout(
                     &rollout_task,
                     cfg,
                     sample_idx,
