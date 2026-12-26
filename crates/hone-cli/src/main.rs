@@ -274,6 +274,7 @@ pub fn resolve_config_paths(cfg: &mut HoneConfig, config_path: &Path) {
         &mut cfg.model.checkpoint_path,
         &mut cfg.model.inference_path,
         &mut cfg.model.adapter_dir,
+        &mut cfg.skills.library_path,
     ] {
         if let Some(path) = opt.as_mut() {
             if path.is_relative() {

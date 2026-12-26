@@ -184,6 +184,8 @@ pub struct HoneConfig {
     pub hardware: HardwareConfig,
     #[serde(default)]
     pub verifiers: VerifiersConfig,
+    #[serde(default)]
+    pub skills: SkillsConfig,
 }
 
 impl Default for HoneConfig {
@@ -198,6 +200,7 @@ impl Default for HoneConfig {
             gate: GateConfig::default(),
             hardware: HardwareConfig::default(),
             verifiers: VerifiersConfig::default(),
+            skills: SkillsConfig::default(),
         }
     }
 }
@@ -256,6 +259,7 @@ impl HoneConfig {
         self.gate.validate()?;
         self.hardware.validate()?;
         self.verifiers.validate()?;
+        self.skills.validate()?;
         Ok(())
     }
 

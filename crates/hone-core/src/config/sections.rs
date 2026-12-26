@@ -1,4 +1,5 @@
 use std::fmt;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 use serde::de::{self, Visitor};
@@ -398,6 +399,56 @@ impl VerifiersConfig {
             && self.answer_match.default_tolerance >= 0.0)
         {
             bail!("config.verifiers.answer_match.default_tolerance must be finite and >= 0.0");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SkillsConfig {
+    pub enabled: bool,
+    pub library_path: Option<PathBuf>,
+    pub top_k: usize,
+    pub max_skills: usize,
+    pub stale_after_generations: u64,
+    pub min_transfer_win_rate: f64,
+    pub transfer_eval_tasks: usize,
+}
+
+impl Default for SkillsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            library_path: None,
+            top_k: 3,
+            max_skills: 128,
+            stale_after_generations: 10,
+            min_transfer_win_rate: 0.25,
+            transfer_eval_tasks: 2,
+        }
+    }
+}
+
+impl SkillsConfig {
+    /// Returns the explicit `skills.library_path` if set, otherwise `<work_dir>/skills.jsonl`.
+    pub fn resolved_library_path(&self, work_dir: &Path) -> PathBuf {
+        self.library_path
+            .clone()
+            .unwrap_or_else(|| work_dir.join("skills.jsonl"))
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.top_k == 0 {
+            bail!("config.skills.top_k must be greater than 0");
+        }
+        if self.max_skills == 0 {
+            bail!("config.skills.max_skills must be greater than 0");
+        }
+        if !(self.min_transfer_win_rate.is_finite()
+            && (0.0..=1.0).contains(&self.min_transfer_win_rate))
+        {
+            bail!("config.skills.min_transfer_win_rate must be finite and in [0.0, 1.0]");
         }
         Ok(())
     }
