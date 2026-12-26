@@ -559,6 +559,59 @@ impl SearchConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RlhfConfig {
+    pub enabled: bool,
+    pub queue_path: Option<PathBuf>,
+    pub resolved_path: Option<PathBuf>,
+    pub mix_every_n_generations: u64,
+    pub max_queue_items: usize,
+    pub ambiguity_margin_max: f64,
+}
+
+impl Default for RlhfConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            queue_path: None,
+            resolved_path: None,
+            mix_every_n_generations: 3,
+            max_queue_items: 200,
+            ambiguity_margin_max: 0.05,
+        }
+    }
+}
+
+impl RlhfConfig {
+    /// Returns the explicit `rlhf.queue_path` if set, otherwise `<work_dir>/review_queue.jsonl`.
+    pub fn resolved_queue_path(&self, work_dir: &Path) -> PathBuf {
+        self.queue_path
+            .clone()
+            .unwrap_or_else(|| work_dir.join("review_queue.jsonl"))
+    }
+
+    /// Returns the explicit `rlhf.resolved_path` if set, otherwise `<work_dir>/review_preferences.jsonl`.
+    pub fn resolved_preferences_path(&self, work_dir: &Path) -> PathBuf {
+        self.resolved_path
+            .clone()
+            .unwrap_or_else(|| work_dir.join("review_preferences.jsonl"))
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.mix_every_n_generations == 0 {
+            bail!("config.rlhf.mix_every_n_generations must be greater than 0");
+        }
+        if self.max_queue_items == 0 {
+            bail!("config.rlhf.max_queue_items must be greater than 0");
+        }
+        if !(self.ambiguity_margin_max.is_finite() && self.ambiguity_margin_max >= 0.0) {
+            bail!("config.rlhf.ambiguity_margin_max must be finite and >= 0.0");
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
