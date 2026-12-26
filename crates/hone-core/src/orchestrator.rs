@@ -26,7 +26,7 @@ use crate::rlhf::{extract_ambiguous_pairs, PreferenceStore, ReviewQueue};
 use crate::search::run_search_rollout;
 use crate::setup::RuntimeManager;
 use crate::skills::{
-    evaluate_transfer_gate, extract_candidate_skill, inject_skills_into_task, SkillLibrary,
+    distill_candidate_skill, evaluate_transfer_gate, inject_skills_into_task, SkillLibrary,
     SkillStatus,
 };
 use crate::types::{
@@ -317,14 +317,29 @@ pub fn collect_train_groups_with_skills(
     verifier: &dyn VerifierPipeline,
     skills: Option<&SkillLibrary>,
 ) -> Result<Vec<RolloutGroup>> {
+    let (groups, _) = collect_train_groups_tracking_skills(cfg, tasks, engine, verifier, skills)?;
+    Ok(groups)
+}
+
+type SkillUsageLog = Vec<(Vec<String>, bool)>;
+
+fn collect_train_groups_tracking_skills(
+    cfg: &HoneConfig,
+    tasks: &[Task],
+    engine: &dyn InferenceEngine,
+    verifier: &dyn VerifierPipeline,
+    skills: Option<&SkillLibrary>,
+) -> Result<(Vec<RolloutGroup>, SkillUsageLog)> {
     let executor = DefaultToolExecutor::default();
-    run_parallel(tasks, cfg.inference.concurrency, |_, task| {
-        let rollout_task = match skills {
+    let usage_log: Mutex<SkillUsageLog> = Mutex::new(Vec::new());
+    let groups = run_parallel(tasks, cfg.inference.concurrency, |_, task| {
+        let (rollout_task, used_skill_ids) = match skills {
             Some(lib) if cfg.skills.enabled => {
                 let retrieved = lib.retrieve(task, cfg.skills.top_k);
-                inject_skills_into_task(task, &retrieved)
+                let ids: Vec<String> = retrieved.iter().map(|s| s.id.clone()).collect();
+                (inject_skills_into_task(task, &retrieved), ids)
             }
-            _ => task.clone(),
+            _ => (task.clone(), Vec::new()),
         };
         let mut samples = Vec::new();
         let mut reports = Vec::new();
@@ -358,8 +373,20 @@ pub fn collect_train_groups_with_skills(
             }
         }
 
+        if !used_skill_ids.is_empty() {
+            let any_passed = reports.iter().any(|r| r.hard_pass);
+            usage_log
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((used_skill_ids, any_passed));
+        }
+
         Ok((task.clone(), samples))
-    })
+    })?;
+    Ok((
+        groups,
+        usage_log.into_inner().unwrap_or_else(|e| e.into_inner()),
+    ))
 }
 
 fn map_trainer_backend(backend: TrainerBackend) -> hone_trainer::TrainerBackend {
@@ -696,6 +723,7 @@ impl<'a> Orchestrator<'a> {
         } else {
             None
         };
+        let mut skill_usage_log: Vec<(Vec<String>, bool)> = Vec::new();
         let groups = if let Some(harness) = self.harness {
             let executor = DefaultToolExecutor::default();
             run_parallel(
@@ -728,13 +756,15 @@ impl<'a> Orchestrator<'a> {
                 },
             )?
         } else {
-            collect_train_groups_with_skills(
+            let (groups, usage) = collect_train_groups_tracking_skills(
                 self.cfg,
                 &selected_tasks,
                 self.engine,
                 self.verifier,
                 skill_lib.as_ref(),
-            )?
+            )?;
+            skill_usage_log = usage;
+            groups
         };
         curriculum.record_groups(gen_id, &groups);
         curriculum.save_atomic(&curriculum_path)?;
@@ -764,6 +794,9 @@ impl<'a> Orchestrator<'a> {
                 SkillLibrary::load(&skills_path)?.snapshot_to(&pre_snap)?;
                 prev_skills_snap = Some(pre_snap);
             }
+            for (used_ids, passed) in &skill_usage_log {
+                lib.record_usage(used_ids, gen_id, *passed);
+            }
             let executor = DefaultToolExecutor::default();
             let mut promoted_any = 0usize;
             for (task, samples) in &groups {
@@ -777,9 +810,14 @@ impl<'a> Orchestrator<'a> {
                 else {
                     continue;
                 };
-                if let Some(mut candidate) =
-                    extract_candidate_skill(task, best_rollout, best_report, gen_id)
-                {
+                if let Some(mut candidate) = distill_candidate_skill(
+                    task,
+                    best_rollout,
+                    best_report,
+                    gen_id,
+                    &self.cfg.inference,
+                    self.engine,
+                )? {
                     let heldout: Vec<Task> = train_tasks
                         .iter()
                         .filter(|t| t.id != task.id)

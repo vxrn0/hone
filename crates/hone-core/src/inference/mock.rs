@@ -151,6 +151,25 @@ impl InferenceEngine for MockInferenceEngine {
                 token_logprobs: Some(vec![-0.1, -0.1, -0.1]),
             });
         }
+        if prompt_lower.contains("distill a reusable skill") {
+            return Ok(GenerateResponse {
+                raw_output: r#"{"kind":"heuristic","title":"Strict format check","content":"Verify required keys and close think tags before emitting output.","tags":["format","schema"]}"#.to_string(),
+                tool_calls: Vec::new(),
+                mean_logprob: Some(-0.1),
+                token_ids: Some(vec![1, 2, 3]),
+                token_logprobs: Some(vec![-0.1, -0.1, -0.1]),
+            });
+        }
+        if prompt_lower.contains("compress the reasoning trace") {
+            return Ok(GenerateResponse {
+                raw_output: "<think>Verify constraints and compute final result directly.</think>"
+                    .to_string(),
+                tool_calls: Vec::new(),
+                mean_logprob: Some(-0.1),
+                token_ids: Some(vec![1, 2, 3]),
+                token_logprobs: Some(vec![-0.1, -0.1, -0.1]),
+            });
+        }
         if prompt_lower.contains("propose one novel") {
             let lower = prompt_lower;
             let id = &req.task_id;

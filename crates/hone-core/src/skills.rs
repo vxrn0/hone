@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::path::Path;
@@ -9,8 +9,10 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::config::InferenceConfig;
-use crate::inference::{run_task_rollout, InferenceEngine, ToolExecutor};
-use crate::types::{Rollout, Task, TaskDomain, VerificationReport, VerifierPipeline};
+use crate::inference::{run_task_rollout, GenerateRequest, InferenceEngine, ToolExecutor};
+use crate::types::{
+    split_think_and_answer, Rollout, Task, TaskDomain, VerificationReport, VerifierPipeline,
+};
 
 /// Category of reusable episodic memory stored in [`SkillLibrary`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -170,30 +172,74 @@ impl SkillLibrary {
         }
     }
 
-    /// Retrieves up to `top_k` active skills ranked by domain match, lexical overlap, and transfer win rate.
+    /// Retrieves up to `top_k` active skills using stop-word filtering, IDF-weighted lexical
+    /// overlap, domain affinity, and Bayesian-smoothed transfer win rate.
     pub fn retrieve(&self, task: &Task, top_k: usize) -> Vec<Skill> {
         if top_k == 0 {
             return Vec::new();
         }
+        let active: Vec<&Skill> = self.active_skills().collect();
+        if active.is_empty() {
+            return Vec::new();
+        }
+
         let task_tokens = tokenize(&task.prompt);
-        let mut scored: Vec<(f64, u32, &Skill)> = self
-            .active_skills()
-            .map(|skill| {
-                let mut score = 0.0;
-                if skill.domain == Some(task.domain) {
-                    score += 2.0;
+        let n_docs = active.len() as f64;
+        let mut doc_freq: HashMap<String, usize> = HashMap::new();
+        let mut doc_meta: Vec<(HashSet<String>, HashSet<String>)> =
+            Vec::with_capacity(active.len());
+
+        for skill in &active {
+            let mut title_tag_tokens = tokenize(&skill.title);
+            for tag in &skill.tags {
+                title_tag_tokens.extend(tokenize(tag));
+            }
+            let mut body_tokens = tokenize(&skill.content);
+            body_tokens.retain(|t| !title_tag_tokens.contains(t));
+
+            let mut union = title_tag_tokens.clone();
+            union.extend(body_tokens.iter().cloned());
+            for tok in union {
+                *doc_freq.entry(tok).or_insert(0) += 1;
+            }
+            doc_meta.push((title_tag_tokens, body_tokens));
+        }
+
+        let idf = |tok: &str| -> f64 {
+            let df = doc_freq.get(tok).copied().unwrap_or(0) as f64;
+            ((n_docs + 1.0) / (df + 1.0)).ln() + 1.0
+        };
+
+        let mut scored: Vec<(f64, u32, &Skill)> = active
+            .into_iter()
+            .zip(doc_meta)
+            .filter_map(|(skill, (title_tag_tokens, body_tokens))| {
+                let domain_match = skill.domain == Some(task.domain);
+                let mut lexical = 0.0;
+                for tok in &task_tokens {
+                    if title_tag_tokens.contains(tok) {
+                        lexical += 2.0 * idf(tok);
+                    } else if body_tokens.contains(tok) {
+                        lexical += idf(tok);
+                    }
                 }
-                let mut skill_tokens = tokenize(&skill.title);
-                skill_tokens.extend(tokenize(&skill.content));
-                for tag in &skill.tags {
-                    skill_tokens.extend(tokenize(tag));
+                // Do not inject unrelated cross-domain skills or empty-overlap noise.
+                if !domain_match && lexical < 1.0 {
+                    return None;
                 }
-                let overlap = task_tokens.intersection(&skill_tokens).count() as f64;
-                score += overlap.min(8.0) * 0.5;
-                score += skill.win_rate() * 0.75;
-                (score, skill.version, skill)
+                if task_tokens.is_empty() && !domain_match {
+                    return None;
+                }
+
+                let mut score = lexical.min(12.0);
+                if domain_match {
+                    score += 1.5;
+                }
+                let smoothed_win_rate =
+                    (skill.transfer_wins as f64 + 1.0) / (skill.transfer_trials as f64 + 2.0);
+                score += smoothed_win_rate * 0.5;
+                Some((score, skill.version, skill))
             })
-            .filter(|(score, _, _)| *score > 0.0)
             .collect();
 
         scored.sort_by(|a, b| {
@@ -276,21 +322,171 @@ impl SkillLibrary {
 }
 
 /// Formats retrieved skills into a concise prompt block for task context injection.
+/// [`SkillKind::HelperScript`] entries are rendered inside fenced code blocks for reuse.
 pub fn format_context_block(skills: &[Skill]) -> String {
     if skills.is_empty() {
         return String::new();
     }
     let mut out = String::from("# Relevant Skills\n");
     for skill in skills {
-        out.push_str(&format!(
-            "- [{} v{}] {}: {}\n",
-            skill.id,
-            skill.version,
-            skill.title.trim(),
-            skill.content.trim()
-        ));
+        let content = skill.content.trim();
+        if skill.kind == SkillKind::HelperScript && !content.contains("```") {
+            out.push_str(&format!(
+                "- [{} v{}] {} (helper script):\n```python\n{content}\n```\n",
+                skill.id,
+                skill.version,
+                skill.title.trim(),
+            ));
+        } else {
+            out.push_str(&format!(
+                "- [{} v{}] {}: {}\n",
+                skill.id,
+                skill.version,
+                skill.title.trim(),
+                content
+            ));
+        }
     }
     out
+}
+
+#[derive(Debug, Deserialize)]
+struct RawDistilledSkill {
+    #[serde(default)]
+    kind: SkillKind,
+    title: String,
+    content: String,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+fn extract_json_object(text: &str) -> &str {
+    let trimmed = text.trim();
+    if trimmed.starts_with('{') {
+        return trimmed;
+    }
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
+        if start < end {
+            return trimmed[start..=end].trim();
+        }
+    }
+    trimmed
+}
+
+fn extract_python_helper_block(answer_text: &str) -> Option<String> {
+    let fence_start = answer_text.find("```python")?;
+    let after = &answer_text[fence_start + "```python".len()..];
+    let body = after.split_once("```").map(|(b, _)| b)?.trim();
+    if !body.contains("def ") || body.len() < 16 || body.len() > 600 {
+        return None;
+    }
+    Some(body.to_string())
+}
+
+/// Uses the active model to distill a generalized, reusable skill from a verified winning rollout.
+/// Falls back to [`extract_candidate_skill`] if generation fails or returns unparseable JSON.
+pub fn distill_candidate_skill(
+    task: &Task,
+    rollout: &Rollout,
+    report: &VerificationReport,
+    generation: u64,
+    inference_cfg: &InferenceConfig,
+    engine: &dyn InferenceEngine,
+) -> Result<Option<Skill>> {
+    if !report.hard_pass {
+        return Ok(None);
+    }
+    let think_preview: String = rollout
+        .think_text
+        .as_deref()
+        .unwrap_or("")
+        .chars()
+        .take(500)
+        .collect();
+    let answer_preview: String = rollout.answer_text.chars().take(500).collect();
+    let task_preview: String = task.prompt.chars().take(300).collect();
+
+    let prompt = format!(
+        "Distill a reusable skill from the verified winning solution below.\n\
+         Domain: {:?}\n\
+         Task: {task_preview}\n\
+         Reasoning: {think_preview}\n\
+         Solution: {answer_preview}\n\
+         Do NOT hardcode task-specific answers; generalize into a reusable procedure, heuristic, template, or helper_script.\n\
+         Return ONLY a JSON object: {{\"kind\":\"procedure|heuristic|template|helper_script\",\"title\":\"...\",\"content\":\"...\",\"tags\":[\"tag1\",\"tag2\"]}}",
+        task.domain
+    );
+
+    let req = GenerateRequest {
+        task_id: format!("skill_distill_{}", task.id),
+        prompt,
+        system_prompt: Some(
+            "You extract concise, generalizable, reusable skills from verified solutions."
+                .to_string(),
+        ),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        decoding: inference_cfg.decoding_for(false),
+        sample_idx: 0,
+        seed: None,
+        is_eval: false,
+    };
+
+    if let Ok(resp) = engine.generate(&req) {
+        let (_think, answer, unclosed) = split_think_and_answer(&resp.raw_output);
+        if !unclosed {
+            if let Ok(raw) = serde_json::from_str::<RawDistilledSkill>(extract_json_object(&answer))
+            {
+                let title = raw.title.trim().chars().take(96).collect::<String>();
+                let max_chars = if raw.kind == SkillKind::HelperScript {
+                    600
+                } else {
+                    320
+                };
+                let content = raw
+                    .content
+                    .trim()
+                    .chars()
+                    .take(max_chars)
+                    .collect::<String>();
+                if !title.is_empty() && content.len() >= 12 {
+                    let domain_tag = format!("{:?}", task.domain).to_ascii_lowercase();
+                    let mut tags = vec![domain_tag.clone()];
+                    for tag in raw.tags {
+                        let cleaned = sanitize_slug(&tag);
+                        if cleaned.len() >= 2 && !is_stop_word(&cleaned) && !tags.contains(&cleaned)
+                        {
+                            tags.push(cleaned);
+                        }
+                    }
+                    tags.sort();
+                    let slug = sanitize_slug(&title);
+                    let id_slug = if slug.is_empty() {
+                        sanitize_slug(&task.id)
+                    } else {
+                        slug
+                    };
+                    return Ok(Some(Skill {
+                        id: format!("skill_{domain_tag}_{id_slug}"),
+                        version: 1,
+                        kind: raw.kind,
+                        domain: Some(task.domain),
+                        title,
+                        content,
+                        tags,
+                        source_task_id: Some(task.id.clone()),
+                        status: SkillStatus::Candidate,
+                        transfer_wins: 0,
+                        transfer_trials: 0,
+                        created_generation: generation,
+                        last_used_generation: generation,
+                    }));
+                }
+            }
+        }
+    }
+
+    Ok(extract_candidate_skill(task, rollout, report, generation))
 }
 
 /// Returns a copy of `task` with retrieved skills appended to `system_prompt` without altering `prompt` or `messages`.
@@ -307,7 +503,8 @@ pub fn inject_skills_into_task(task: &Task, skills: &[Skill]) -> Task {
     enriched
 }
 
-/// Extracts a concise candidate skill from a passing rollout, skipping trivial or empty traces.
+/// Extracts a concise candidate skill deterministically from a passing rollout.
+/// For `Code` tasks with a clean self-contained function, extracts a [`SkillKind::HelperScript`].
 pub fn extract_candidate_skill(
     task: &Task,
     rollout: &Rollout,
@@ -316,6 +513,36 @@ pub fn extract_candidate_skill(
 ) -> Option<Skill> {
     if !report.hard_pass {
         return None;
+    }
+
+    let domain_tag = format!("{:?}", task.domain).to_ascii_lowercase();
+    let slug = sanitize_slug(&task.id);
+    let mut tags = vec![domain_tag.clone()];
+    for tok in tokenize(&task.prompt).into_iter().take(4) {
+        if !tags.contains(&tok) {
+            tags.push(tok);
+        }
+    }
+    tags.sort();
+
+    if task.domain == TaskDomain::Code {
+        if let Some(script) = extract_python_helper_block(&rollout.answer_text) {
+            return Some(Skill {
+                id: format!("skill_{domain_tag}_{slug}"),
+                version: 1,
+                kind: SkillKind::HelperScript,
+                domain: Some(task.domain),
+                title: format!("Python helper from {}", task.id),
+                content: script,
+                tags,
+                source_task_id: Some(task.id.clone()),
+                status: SkillStatus::Candidate,
+                transfer_wins: 0,
+                transfer_trials: 0,
+                created_generation: generation,
+                last_used_generation: generation,
+            });
+        }
     }
 
     let raw_note = rollout
@@ -354,16 +581,6 @@ pub fn extract_candidate_skill(
     if content.len() < 12 {
         return None;
     }
-
-    let domain_tag = format!("{:?}", task.domain).to_ascii_lowercase();
-    let slug = sanitize_slug(&task.id);
-    let mut tags = vec![domain_tag.clone()];
-    for tok in tokenize(&task.prompt).into_iter().take(4) {
-        if !tags.contains(&tok) {
-            tags.push(tok);
-        }
-    }
-    tags.sort();
 
     Some(Skill {
         id: format!("skill_{domain_tag}_{slug}"),
@@ -473,10 +690,54 @@ pub fn evaluate_transfer_gate(
     })
 }
 
+fn is_stop_word(tok: &str) -> bool {
+    matches!(
+        tok,
+        "the"
+            | "and"
+            | "for"
+            | "with"
+            | "that"
+            | "this"
+            | "from"
+            | "into"
+            | "your"
+            | "only"
+            | "return"
+            | "write"
+            | "using"
+            | "task"
+            | "result"
+            | "answer"
+            | "value"
+            | "object"
+            | "function"
+            | "code"
+            | "prompt"
+            | "check"
+            | "what"
+            | "when"
+            | "which"
+            | "then"
+            | "also"
+            | "have"
+            | "will"
+            | "must"
+            | "should"
+            | "can"
+            | "are"
+            | "not"
+            | "you"
+            | "one"
+            | "two"
+    )
+}
+
 fn tokenize(text: &str) -> HashSet<String> {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|tok| tok.len() >= 2)
         .map(|tok| tok.to_ascii_lowercase())
+        .filter(|tok| !is_stop_word(tok))
         .collect()
 }
 
@@ -767,5 +1028,130 @@ mod tests {
         let pruned = lib.prune(12, 5, 5, 0.25);
         assert_eq!(pruned, 2);
         assert_eq!(lib.active_skills().count(), 1);
+    }
+
+    #[test]
+    fn idf_stopwords_filter_unrelated_and_record_usage_prevents_staleness() {
+        let mut lib = SkillLibrary::default();
+        lib.upsert(Skill {
+            id: "rare_dijkstra".into(),
+            version: 1,
+            kind: SkillKind::HelperScript,
+            domain: Some(TaskDomain::Code),
+            title: "Dijkstra shortest path".into(),
+            content: "def dijkstra(graph, src):\n    return {}".into(),
+            tags: vec!["graph".into(), "dijkstra".into()],
+            source_task_id: None,
+            status: SkillStatus::Active,
+            transfer_wins: 1,
+            transfer_trials: 1,
+            created_generation: 1,
+            last_used_generation: 1,
+        });
+        lib.upsert(Skill {
+            id: "generic_json".into(),
+            version: 1,
+            kind: SkillKind::Template,
+            domain: Some(TaskDomain::StrictIf),
+            title: "Return the object value".into(),
+            content: "Write your result with return value".into(),
+            tags: vec!["json".into()],
+            source_task_id: None,
+            status: SkillStatus::Active,
+            transfer_wins: 1,
+            transfer_trials: 1,
+            created_generation: 1,
+            last_used_generation: 1,
+        });
+
+        let task = sample_task(
+            "t_graph",
+            TaskDomain::Reasoning,
+            "Compute the dijkstra shortest path for the graph",
+        );
+        let hits = lib.retrieve(&task, 2);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "rare_dijkstra");
+
+        let rendered = format_context_block(&hits);
+        assert!(rendered.contains("```python"));
+        assert!(rendered.contains("def dijkstra"));
+
+        // record_usage refreshes last_used_generation so active skill survives prune.
+        lib.record_usage(&["rare_dijkstra".to_string()], 10, true);
+        let pruned = lib.prune(11, 10, 5, 0.25);
+        assert_eq!(pruned, 1);
+        assert!(lib.get("rare_dijkstra").unwrap().status == SkillStatus::Active);
+        assert_eq!(lib.get("rare_dijkstra").unwrap().transfer_trials, 2);
+    }
+
+    #[test]
+    fn distill_candidate_skill_parses_model_json_and_extracts_helper_script() {
+        struct DistillMock;
+        impl InferenceEngine for DistillMock {
+            fn name(&self) -> &str {
+                "distill_mock"
+            }
+            fn lora_capability(&self) -> LoraCapability {
+                LoraCapability::None
+            }
+            fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+            fn generate(&self, _req: &GenerateRequest) -> Result<GenerateResponse> {
+                Ok(GenerateResponse {
+                    raw_output: r#"{"kind":"procedure","title":"Schema First","content":"Validate required JSON keys before closing output.","tags":["json","validation"]}"#.to_string(),
+                    tool_calls: Vec::new(),
+                    mean_logprob: None,
+                    token_ids: None,
+                    token_logprobs: None,
+                })
+            }
+        }
+
+        let task = sample_task("t_schema", TaskDomain::StrictIf, "Return valid JSON");
+        let rollout = Rollout {
+            task_id: "t_schema".into(),
+            prompt: task.prompt.clone(),
+            raw_output: r#"{"status":"ok"}"#.into(),
+            think_text: Some("Check required keys carefully.".into()),
+            answer_text: r#"{"status":"ok"}"#.into(),
+            tool_calls: Vec::new(),
+            turns: 1,
+            transcript: Vec::new(),
+            think_tokens: 4,
+            answer_tokens: 4,
+            mean_logprob: None,
+            token_ids: None,
+            token_logprobs: None,
+        };
+        let report = VerificationReport {
+            task_id: "t_schema".into(),
+            overall_reward: 1.0,
+            hard_pass: true,
+            outcomes: Vec::new(),
+            sub_metrics: BTreeMap::new(),
+        };
+        let distilled = distill_candidate_skill(
+            &task,
+            &rollout,
+            &report,
+            2,
+            &InferenceConfig::default(),
+            &DistillMock,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(distilled.kind, SkillKind::Procedure);
+        assert_eq!(distilled.title, "Schema First");
+
+        let code_task = sample_task("t_code", TaskDomain::Code, "Write add helper");
+        let code_rollout = Rollout {
+            answer_text: "```python\ndef add(a, b):\n    return a + b\n```".into(),
+            ..rollout
+        };
+        let helper = extract_candidate_skill(&code_task, &code_rollout, &report, 2).unwrap();
+        assert_eq!(helper.kind, SkillKind::HelperScript);
+        assert!(helper.content.contains("def add"));
     }
 }
