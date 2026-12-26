@@ -502,6 +502,63 @@ impl HarnessConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchStrategy {
+    #[default]
+    Linear,
+    BestOfN,
+    ReflectionTree,
+    Mcts,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SearchConfig {
+    pub strategy: SearchStrategy,
+    pub best_of_n: usize,
+    pub branch_factor: usize,
+    pub mcts_simulations: usize,
+    pub mcts_exploration_c: f64,
+    pub compress_think: bool,
+    pub max_distilled_think_tokens: usize,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        Self {
+            strategy: SearchStrategy::Linear,
+            best_of_n: 4,
+            branch_factor: 2,
+            mcts_simulations: 6,
+            mcts_exploration_c: 1.414,
+            compress_think: false,
+            max_distilled_think_tokens: 256,
+        }
+    }
+}
+
+impl SearchConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.best_of_n == 0 {
+            bail!("config.search.best_of_n must be greater than 0");
+        }
+        if self.branch_factor == 0 {
+            bail!("config.search.branch_factor must be greater than 0");
+        }
+        if self.mcts_simulations == 0 {
+            bail!("config.search.mcts_simulations must be greater than 0");
+        }
+        if !(self.mcts_exploration_c.is_finite() && self.mcts_exploration_c >= 0.0) {
+            bail!("config.search.mcts_exploration_c must be finite and >= 0.0");
+        }
+        if self.max_distilled_think_tokens == 0 {
+            bail!("config.search.max_distilled_think_tokens must be greater than 0");
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -188,6 +188,8 @@ pub struct HoneConfig {
     pub skills: SkillsConfig,
     #[serde(default)]
     pub harness: HarnessConfig,
+    #[serde(default)]
+    pub search: SearchConfig,
 }
 
 impl Default for HoneConfig {
@@ -204,6 +206,7 @@ impl Default for HoneConfig {
             verifiers: VerifiersConfig::default(),
             skills: SkillsConfig::default(),
             harness: HarnessConfig::default(),
+            search: SearchConfig::default(),
         }
     }
 }
@@ -264,6 +267,7 @@ impl HoneConfig {
         self.verifiers.validate()?;
         self.skills.validate()?;
         self.harness.validate()?;
+        self.search.validate()?;
         Ok(())
     }
 
