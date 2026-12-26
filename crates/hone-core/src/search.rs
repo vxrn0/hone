@@ -122,19 +122,29 @@ pub fn compress_think_trace(
         }
     }
 
-    // Hard word cap if a single long sentence still exceeded the budget.
+    // Hard word + char cap so estimate_tokens (max of word-based and char-based) stays <= max_think_tokens.
     if estimate_tokens(&compressed) > max_think_tokens {
-        let max_words = ((max_think_tokens * 3) / 4).max(1);
         let words: Vec<&str> = compressed.split_whitespace().collect();
-        if words.len() > max_words {
-            let head_n = (max_words / 2).max(1);
-            let tail_n = max_words.saturating_sub(head_n);
+        let mut take = ((max_think_tokens * 3) / 4).min(words.len()).max(1);
+        let mut capped;
+        loop {
+            let head_n = (take / 2).max(1);
+            let tail_n = take.saturating_sub(head_n);
             let mut parts = words[..head_n].to_vec();
-            if tail_n > 0 && tail_n < words.len() - head_n {
+            if tail_n > 0 && tail_n < words.len().saturating_sub(head_n) {
                 parts.extend_from_slice(&words[words.len() - tail_n..]);
             }
-            compressed = parts.join(" ");
+            capped = parts.join(" ");
+            if estimate_tokens(&capped) <= max_think_tokens || take <= 1 {
+                break;
+            }
+            take -= 1;
         }
+        if estimate_tokens(&capped) > max_think_tokens {
+            let max_chars = max_think_tokens.saturating_mul(4).max(1);
+            capped = capped.chars().take(max_chars).collect();
+        }
+        compressed = capped;
     }
 
     let mut candidate = rollout.clone();

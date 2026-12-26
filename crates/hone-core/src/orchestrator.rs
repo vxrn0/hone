@@ -1568,10 +1568,10 @@ mod tests {
         let train_path = dir.path().join("train.jsonl");
         let eval_path = dir.path().join("eval.jsonl");
         let work_dir = dir.path().join(".hone");
-        let task = make_task("t1");
-        let eval_task = make_task("e1");
-        write_tasks_jsonl(&train_path, std::slice::from_ref(&task));
-        write_tasks_jsonl(&eval_path, std::slice::from_ref(&eval_task));
+        let tasks = [make_task("t0"), make_task("t1")];
+        write_tasks_jsonl(&train_path, &tasks);
+        write_tasks_jsonl(&eval_path, &tasks);
+        let task = &tasks[0];
 
         let mut cfg = HoneConfig {
             work_dir: work_dir.clone(),
