@@ -10,11 +10,23 @@ use crate::types::{
     TaskDomain, ToolDefinition, VerifierPipeline,
 };
 
+/// Generation strategy used by the self-play task proposer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposeMode {
+    #[default]
+    Scratch,
+    Evolve,
+    Mixed,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProposeRequest<'a> {
     pub count: usize,
     pub domain: TaskDomain,
+    pub mode: ProposeMode,
     pub seed_tasks: &'a [Task],
+    pub evolve_seeds: &'a [Task],
     pub existing_train: &'a [Task],
     pub existing_eval: &'a [Task],
     pub generation: u64,
@@ -52,6 +64,8 @@ struct RawProposedTask {
     tools: Vec<ToolDefinition>,
     #[serde(default)]
     required_tools: Vec<String>,
+    #[serde(default)]
+    must_contain: Vec<String>,
 }
 
 const EVAL_JACCARD_LEAK_THRESHOLD: f64 = 0.85;
@@ -87,7 +101,88 @@ fn is_near_eval_duplicate(candidate: &HashSet<String>, eval_sets: &[HashSet<Stri
     })
 }
 
+fn has_banned_test_patterns(test_code: &str) -> bool {
+    let lower = test_code.to_ascii_lowercase();
+    for banned in [
+        "sys.exit",
+        "os._exit",
+        "except:",
+        "except exception:",
+        "except baseexception:",
+    ] {
+        if lower.contains(banned) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_tautological_comparison(expr: &str) -> bool {
+    if let Some((lhs, rhs)) = expr.split_once("==") {
+        let l = lhs.trim();
+        let r = rhs.trim();
+        if !l.is_empty() && l == r {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_non_builtin_call(expr: &str) -> bool {
+    const BUILTINS: &[&str] = &[
+        "len",
+        "int",
+        "float",
+        "str",
+        "bool",
+        "list",
+        "dict",
+        "set",
+        "tuple",
+        "abs",
+        "min",
+        "max",
+        "sum",
+        "round",
+        "sorted",
+        "print",
+        "type",
+        "isinstance",
+        "all",
+        "any",
+    ];
+    let bytes = expr.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+            {
+                i += 1;
+            }
+            let ident = &expr[start..i];
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'(' {
+                let leaf = ident.rsplit('.').next().unwrap_or(ident);
+                if !BUILTINS.contains(&leaf) {
+                    return true;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 fn has_nontrivial_assert(test_code: &str) -> bool {
+    if has_banned_test_patterns(test_code) {
+        return false;
+    }
     for line in test_code.lines() {
         let trimmed = line.trim();
         let rest = if let Some(r) = trimmed.strip_prefix("assert ") {
@@ -101,9 +196,34 @@ fn has_nontrivial_assert(test_code: &str) -> bool {
         if expr.is_empty() || expr == "True" || expr == "1" || expr == "not False" {
             continue;
         }
-        if expr.contains('(') || expr.contains("==") || expr.contains("!=") || expr.contains(" in ")
-        {
+        if is_tautological_comparison(expr) {
+            continue;
+        }
+        if has_non_builtin_call(expr) {
             return true;
+        }
+    }
+    false
+}
+
+fn prompt_echoes_answer(prompt: &str, expected_answer: &str) -> bool {
+    let ans = expected_answer.trim().to_ascii_lowercase();
+    if ans.len() < 2 {
+        return false;
+    }
+    let lower = prompt.to_ascii_lowercase();
+    for marker in ["answer is ", "equals ", "= "] {
+        if let Some(idx) = lower.find(marker) {
+            let after = lower[idx + marker.len()..].trim_start();
+            if let Some(tail) = after.strip_prefix(&ans) {
+                let boundary = tail
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_ascii_alphanumeric());
+                if boundary {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -160,6 +280,29 @@ pub fn build_proposer_prompt(domain: TaskDomain, seed: Option<&Task>, index: usi
     )
 }
 
+/// Builds an evolution prompt that escalates a solved task into a harder verifiable variant.
+/// Preserves the `"Propose ONE novel"` phrasing for mock-engine compatibility.
+pub fn build_evolution_prompt(domain: TaskDomain, seed: &Task, index: usize) -> String {
+    let schema_hint = match domain {
+        TaskDomain::StrictIf => {
+            r#"Return ONLY a JSON object: {"prompt":"...","required_keys":["key1","key2"]}. Add stricter schema requirements or nested constraints."#
+        }
+        TaskDomain::Reasoning => {
+            r#"Return ONLY a JSON object: {"prompt":"...","expected_answer":"..."}. Add an extra reasoning step or edge case without echoing the answer."#
+        }
+        TaskDomain::Code => {
+            r#"Return ONLY a JSON object: {"prompt":"...","test_code":"from solution import *\nassert ..."}. Escalate to a harder variant with edge-case function-call assertions."#
+        }
+        TaskDomain::ToolUse => {
+            r#"Return ONLY a JSON object: {"prompt":"...","tools":[{"name":"tool_name","description":"...","parameters":{"type":"object","properties":{}},"mock_result":"{...}"}],"required_tools":["tool_name"],"must_contain":["..."]}. Require deterministic multi-step tool usage."#
+        }
+    };
+    format!(
+        "Propose ONE novel evolved (harder multi-step or edge-case) task #{index} for domain {domain:?}.\nBase task to escalate:\n{}\n\n{schema_hint}",
+        seed.prompt
+    )
+}
+
 /// Parses and validates a raw proposer output into a verifiable `Task`.
 pub fn parse_proposed_task(raw_output: &str, domain: TaskDomain, task_id: String) -> Option<Task> {
     let (_think, answer, unclosed) = split_think_and_answer(raw_output);
@@ -209,20 +352,50 @@ pub fn parse_proposed_task(raw_output: &str, domain: TaskDomain, task_id: String
             if tools.is_empty() {
                 return None;
             }
-            let tool_names: HashSet<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+            for tool in &tools {
+                let valid_schema = tool
+                    .parameters
+                    .as_object()
+                    .and_then(|o| o.get("type"))
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|t| t == "object");
+                if !valid_schema {
+                    return None;
+                }
+            }
             let required_tools: Vec<String> = raw
                 .required_tools
                 .into_iter()
                 .map(|n| n.trim().to_string())
                 .filter(|n| !n.is_empty())
                 .collect();
-            if required_tools.is_empty()
-                || required_tools
-                    .iter()
-                    .any(|n| !tool_names.contains(n.as_str()))
-            {
+            if required_tools.is_empty() {
                 return None;
             }
+            for req_name in &required_tools {
+                let tool = tools.iter().find(|t| &t.name == req_name)?;
+                let has_fixture = tool
+                    .mock_result
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || tool
+                        .exec_cmd
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty());
+                if !has_fixture {
+                    return None;
+                }
+            }
+            let must_contain: Vec<String> = raw
+                .must_contain
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let expected_answer = raw
+                .expected_answer
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             Some(Task {
                 id: task_id,
                 domain: TaskDomain::ToolUse,
@@ -234,6 +407,8 @@ pub fn parse_proposed_task(raw_output: &str, domain: TaskDomain, task_id: String
                     required_tools,
                     max_tool_calls: Some(4),
                     max_turns: Some(6),
+                    expected_answer,
+                    must_contain,
                     ..Default::default()
                 },
                 sandbox: None,
@@ -245,6 +420,9 @@ pub fn parse_proposed_task(raw_output: &str, domain: TaskDomain, task_id: String
                 .expected_answer
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())?;
+            if prompt_echoes_answer(&prompt, &expected) {
+                return None;
+            }
             Some(Task {
                 id: task_id,
                 domain: TaskDomain::Reasoning,
@@ -355,9 +533,24 @@ pub fn propose_tasks(
         }
         stats.attempted += 1;
 
-        let seed =
-            (!req.seed_tasks.is_empty()).then(|| &req.seed_tasks[attempt % req.seed_tasks.len()]);
-        let prompt = build_proposer_prompt(req.domain, seed, attempt + 1);
+        let use_evolve = match req.mode {
+            ProposeMode::Scratch => false,
+            ProposeMode::Evolve => !req.evolve_seeds.is_empty() || !req.seed_tasks.is_empty(),
+            ProposeMode::Mixed => attempt.is_multiple_of(2) && !req.evolve_seeds.is_empty(),
+        };
+        let prompt = if use_evolve {
+            let pool = if !req.evolve_seeds.is_empty() {
+                req.evolve_seeds
+            } else {
+                req.seed_tasks
+            };
+            let seed = &pool[attempt % pool.len()];
+            build_evolution_prompt(req.domain, seed, attempt + 1)
+        } else {
+            let seed = (!req.seed_tasks.is_empty())
+                .then(|| &req.seed_tasks[attempt % req.seed_tasks.len()]);
+            build_proposer_prompt(req.domain, seed, attempt + 1)
+        };
         let task_id = next_unique_task_id(req.generation, &mut id_seq, &mut existing_ids);
         let gen_req = GenerateRequest {
             task_id: format!("propose_{task_id}"),
@@ -491,5 +684,35 @@ mod tests {
             &prompt_tokens("Reverse a linked list in Python using O(1) space."),
             &eval_sets
         ));
+    }
+
+    #[test]
+    fn anti_gaming_rejects_tautology_exit_echo_and_missing_tool_fixture() {
+        let taut = r#"{"prompt":"Write python function f().","test_code":"assert 1 == 1"}"#;
+        assert!(parse_proposed_task(taut, TaskDomain::Code, "ag1".into()).is_none());
+
+        let exit_swallow = r#"{"prompt":"Write python function f().","test_code":"import sys\ntry:\n assert f() == 1\nexcept:\n sys.exit(0)"}"#;
+        assert!(parse_proposed_task(exit_swallow, TaskDomain::Code, "ag2".into()).is_none());
+
+        let echo = r#"{"prompt":"Compute value; the answer is 42. Wrap in <answer>.","expected_answer":"42"}"#;
+        assert!(parse_proposed_task(echo, TaskDomain::Reasoning, "ag3".into()).is_none());
+
+        let no_fixture = r#"{"prompt":"Call get_info.","tools":[{"name":"get_info","description":"Info","parameters":{"type":"object"}}],"required_tools":["get_info"]}"#;
+        assert!(parse_proposed_task(no_fixture, TaskDomain::ToolUse, "ag4".into()).is_none());
+
+        let seed = Task {
+            id: "seed1".into(),
+            domain: TaskDomain::Code,
+            prompt: "Write add(a, b).".into(),
+            system_prompt: None,
+            messages: Vec::new(),
+            tools: Vec::new(),
+            constraints: Default::default(),
+            sandbox: None,
+            metadata: serde_json::Value::Null,
+        };
+        let evo = build_evolution_prompt(TaskDomain::Code, &seed, 1);
+        assert!(evo.to_ascii_lowercase().contains("propose one novel"));
+        assert!(evo.contains("Write add(a, b)."));
     }
 }

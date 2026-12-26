@@ -21,7 +21,7 @@ use crate::hardware::HardwareProfile;
 use crate::harness_hook::{HarnessDriver, HarnessEvolutionRequest};
 use crate::inference::{run_task_rollout, DefaultToolExecutor, InferenceEngine, LoraCapability};
 use crate::ledger::{GenerationLedger, GenerationStatus, LedgerEntry};
-use crate::proposer::{propose_tasks, ProposeRequest};
+use crate::proposer::{propose_tasks, ProposeMode, ProposeRequest};
 use crate::rlhf::{extract_ambiguous_pairs, PreferenceStore, ReviewQueue};
 use crate::search::run_search_rollout;
 use crate::setup::RuntimeManager;
@@ -575,16 +575,34 @@ impl<'a> Orchestrator<'a> {
         let eval_tasks = load_tasks_jsonl(&self.cfg.data.eval_tasks)?;
         let baseline_reports = self.ensure_baseline(&eval_tasks)?;
 
+        let curriculum_path = self.cfg.work_dir.join(CURRICULUM_FILENAME);
+        let mut curriculum = CurriculumTracker::load(&curriculum_path)?;
         let gen_id = self.ledger.next_generation_id()?;
         let gen_dir = self.generation_dir(gen_id);
         let mut propose_stats = None;
         if self.cfg.data.propose_per_step > 0 {
             let domain = select_propose_domain(&train_tasks, gen_id);
+            let evolve_seeds: Vec<Task> = train_tasks
+                .iter()
+                .filter(|t| {
+                    curriculum
+                        .get(&t.id)
+                        .is_some_and(|s| s.attempts > 0 && s.ema_pass_rate >= 0.75)
+                })
+                .cloned()
+                .collect();
+            let mode = if evolve_seeds.is_empty() {
+                ProposeMode::Scratch
+            } else {
+                ProposeMode::Mixed
+            };
             let proposed = propose_tasks(
                 &ProposeRequest {
                     count: self.cfg.data.propose_per_step,
                     domain,
+                    mode,
                     seed_tasks: &train_tasks,
+                    evolve_seeds: &evolve_seeds,
                     existing_train: &train_tasks,
                     existing_eval: &eval_tasks,
                     generation: gen_id,
@@ -613,8 +631,6 @@ impl<'a> Orchestrator<'a> {
         let retention_path = gen_dir.join("retention_report.json");
         let eval_path = gen_dir.join("eval_reports.json");
 
-        let curriculum_path = self.cfg.work_dir.join(CURRICULUM_FILENAME);
-        let mut curriculum = CurriculumTracker::load(&curriculum_path)?;
         let selected_tasks = curriculum.select_batch(&train_tasks, gen_id, max_train_tasks);
         let skills_path = self.cfg.skills.resolved_library_path(&self.cfg.work_dir);
         let mut skill_lib = if self.cfg.skills.enabled && self.harness.is_none() {

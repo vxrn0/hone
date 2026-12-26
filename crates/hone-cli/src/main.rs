@@ -17,7 +17,7 @@ use hone_core::hardware::detect_hardware;
 use hone_core::inference::build_inference_engine;
 use hone_core::ledger::GenerationLedger;
 use hone_core::orchestrator::{Orchestrator, StepSummary};
-use hone_core::proposer::{propose_tasks, ProposeRequest};
+use hone_core::proposer::{propose_tasks, ProposeMode, ProposeRequest};
 use hone_core::rlhf::{ReviewChoice, ReviewQueue};
 use hone_core::setup::{build_setup_plan, execute_setup_plan};
 use hone_core::skills::SkillLibrary;
@@ -127,6 +127,8 @@ enum Commands {
         count: usize,
         #[arg(long)]
         domain: Option<String>,
+        #[arg(long, default_value = "mixed")]
+        mode: String,
         #[arg(long)]
         out: Option<PathBuf>,
         #[arg(long, default_value_t = 2)]
@@ -328,6 +330,7 @@ fn main() -> Result<()> {
             config,
             count,
             domain,
+            mode,
             out,
             verify_samples,
             no_filter,
@@ -337,6 +340,7 @@ fn main() -> Result<()> {
             config.as_deref(),
             count,
             domain.as_deref(),
+            &mode,
             out,
             verify_samples,
             no_filter,
@@ -838,11 +842,21 @@ fn cmd_dataset_pull(args: DatasetPullArgs) -> Result<()> {
     Ok(())
 }
 
+fn parse_propose_mode(raw: &str) -> Result<ProposeMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "scratch" => Ok(ProposeMode::Scratch),
+        "evolve" => Ok(ProposeMode::Evolve),
+        "mixed" => Ok(ProposeMode::Mixed),
+        other => bail!("invalid --mode '{other}'; expected scratch, evolve, or mixed"),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_propose(
     config: Option<&Path>,
     count: usize,
     domain: Option<&str>,
+    mode: &str,
     out: Option<PathBuf>,
     verify_samples: usize,
     no_filter: bool,
@@ -850,6 +864,7 @@ fn cmd_propose(
     json_out: bool,
 ) -> Result<()> {
     let (cfg, _) = load_config(config)?;
+    let propose_mode = parse_propose_mode(mode)?;
     let hw = detect_hardware();
     let ledger = GenerationLedger::open(&cfg.work_dir)?;
     let active_adapter = ledger.read_active()?.and_then(|a| a.adapter_path);
@@ -876,7 +891,9 @@ fn cmd_propose(
         &ProposeRequest {
             count,
             domain: resolved_domain,
+            mode: propose_mode,
             seed_tasks: &existing_train,
+            evolve_seeds: &existing_train,
             existing_train: &existing_train,
             existing_eval: &existing_eval,
             generation,
