@@ -1,0 +1,13 @@
+[package]
+name = "hone-harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hone-core = { path = "../hone-core" }
+anyhow.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true

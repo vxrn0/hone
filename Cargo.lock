@@ -476,6 +476,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "hone-harness"
+version = "0.1.2"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "hone-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "hone-trainer"
 version = "0.1.2"
 dependencies = [
