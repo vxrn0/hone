@@ -16,7 +16,7 @@ use hone_core::doctor::run_doctor;
 use hone_core::hardware::detect_hardware;
 use hone_core::inference::build_inference_engine;
 use hone_core::ledger::GenerationLedger;
-use hone_core::orchestrator::{Orchestrator, StepSummary};
+use hone_core::orchestrator::{restore_active_snapshots, Orchestrator, StepSummary};
 use hone_core::proposer::{propose_tasks, ProposeMode, ProposeRequest};
 use hone_core::rlhf::{ReviewChoice, ReviewQueue};
 use hone_core::setup::{build_setup_plan, execute_setup_plan};
@@ -699,13 +699,21 @@ fn cmd_ledger(config: Option<&Path>, json_out: bool) -> Result<()> {
     }
 
     match active {
-        Some(a) => println!(
-            "Active: gen {} (adapter: {})",
-            a.generation,
-            a.adapter_path
-                .as_ref()
-                .map_or_else(|| "none".to_string(), |p| p.display().to_string())
-        ),
+        Some(a) => {
+            println!(
+                "Active: gen {} (adapter: {})",
+                a.generation,
+                a.adapter_path
+                    .as_ref()
+                    .map_or_else(|| "none".to_string(), |p| p.display().to_string())
+            );
+            if let Some(hp) = &a.harness_state_path {
+                println!("  harness: {}", hp.display());
+            }
+            if let Some(sp) = &a.skills_snapshot_path {
+                println!("  skills:  {}", sp.display());
+            }
+        }
         None => println!("Active: none"),
     }
     if entries.is_empty() {
@@ -729,6 +737,7 @@ fn cmd_rollback(generation: u64, config: Option<&Path>, reason: &str) -> Result<
     let (cfg, _) = load_config(config)?;
     let ledger = GenerationLedger::open(&cfg.work_dir)?;
     let state = ledger.rollback(generation, reason)?;
+    restore_active_snapshots(&cfg, &state)?;
     println!(
         "Rolled back to generation {} (adapter: {})",
         state.generation,
@@ -737,6 +746,12 @@ fn cmd_rollback(generation: u64, config: Option<&Path>, reason: &str) -> Result<
             .as_ref()
             .map_or_else(|| "none".to_string(), |p| p.display().to_string())
     );
+    if let Some(hp) = &state.harness_state_path {
+        println!("  restored harness: {}", hp.display());
+    }
+    if let Some(sp) = &state.skills_snapshot_path {
+        println!("  restored skills:  {}", sp.display());
+    }
     println!(
         "Note: active ledger pointer updated in {}; restart any external inference server so it reloads the rolled-back adapter.",
         cfg.work_dir.join("active.toml").display()

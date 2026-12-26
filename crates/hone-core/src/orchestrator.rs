@@ -20,7 +20,7 @@ use crate::gate::{GateDecision, RetentionGate};
 use crate::hardware::HardwareProfile;
 use crate::harness_hook::{HarnessDriver, HarnessEvolutionRequest};
 use crate::inference::{run_task_rollout, DefaultToolExecutor, InferenceEngine, LoraCapability};
-use crate::ledger::{GenerationLedger, GenerationStatus, LedgerEntry};
+use crate::ledger::{ActiveState, GenerationLedger, GenerationStatus, LedgerEntry};
 use crate::proposer::{propose_tasks, ProposeMode, ProposeRequest};
 use crate::rlhf::{extract_ambiguous_pairs, PreferenceStore, ReviewQueue};
 use crate::search::run_search_rollout;
@@ -505,6 +505,47 @@ pub struct Orchestrator<'a> {
     harness: Option<&'a dyn HarnessDriver>,
 }
 
+/// Restores active harness state and skill library files atomically from `state`'s snapshots.
+/// If a snapshot path is `None`, the corresponding active file is removed if present.
+pub fn restore_active_snapshots(cfg: &HoneConfig, state: &ActiveState) -> Result<()> {
+    let active_harness = cfg.harness.resolved_state_path(&cfg.work_dir);
+    restore_or_remove_file(state.harness_state_path.as_deref(), &active_harness)?;
+    let active_skills = cfg.skills.resolved_library_path(&cfg.work_dir);
+    restore_or_remove_file(state.skills_snapshot_path.as_deref(), &active_skills)?;
+    Ok(())
+}
+
+fn restore_or_remove_file(snapshot: Option<&Path>, dest: &Path) -> Result<()> {
+    if let Some(snap) = snapshot {
+        if snap.is_file() {
+            let bytes = fs::read(snap)
+                .with_context(|| format!("failed to read snapshot {}", snap.display()))?;
+            let parent = match dest.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create directory {}", parent.display()))?;
+            let mut tmp = NamedTempFile::new_in(parent)
+                .with_context(|| format!("failed to create temp file in {}", parent.display()))?;
+            tmp.write_all(&bytes)
+                .with_context(|| format!("failed to write restored file {}", dest.display()))?;
+            tmp.as_file()
+                .sync_all()
+                .with_context(|| format!("failed to sync restored file {}", dest.display()))?;
+            tmp.persist(dest)
+                .map_err(|e| e.error)
+                .with_context(|| format!("failed to persist restored file {}", dest.display()))?;
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+    } else if dest.is_file() {
+        let _ = fs::remove_file(dest);
+    }
+    Ok(())
+}
+
 impl<'a> Orchestrator<'a> {
     /// Creates an orchestrator and opens the generation ledger under `cfg.work_dir`.
     pub fn new(
@@ -553,11 +594,28 @@ impl<'a> Orchestrator<'a> {
         write_json_atomic(&gen0_eval_path, &reports)?;
 
         if self.ledger.read_entries()?.is_empty() {
+            let gen0_dir = self.generation_dir(0);
+            let (harness_state_path, skills_snapshot_path) = if let Some(harness) = self.harness {
+                harness.snapshot_initial(&gen0_dir)?
+            } else {
+                let s_path = self.cfg.skills.resolved_library_path(&self.cfg.work_dir);
+                let s_snap = if self.cfg.skills.enabled && s_path.is_file() {
+                    let lib = SkillLibrary::load(&s_path)?;
+                    let dest = gen0_dir.join("skills_snapshot.jsonl");
+                    lib.snapshot_to(&dest)?;
+                    Some(dest)
+                } else {
+                    None
+                };
+                (None, s_snap)
+            };
             let entry = LedgerEntry {
                 generation: 0,
                 parent_generation: None,
                 status: GenerationStatus::Accepted,
                 adapter_path: None,
+                harness_state_path,
+                skills_snapshot_path,
                 config_hash: self.cfg.canonical_hash()?,
                 metrics: aggregate_reports(&reports),
                 notes: "baseline".to_string(),
@@ -683,11 +741,13 @@ impl<'a> Orchestrator<'a> {
 
         let mut prev_harness_snap: Option<PathBuf> = None;
         let mut prev_skills_snap: Option<PathBuf> = None;
+        let mut cand_harness_snap: Option<PathBuf> = None;
+        let mut cand_skills_snap: Option<PathBuf> = None;
         if let Some(harness) = self.harness {
             let (h_snap, s_snap) = harness.snapshot_initial(&gen_dir.join("pre_step"))?;
             prev_harness_snap = h_snap;
             prev_skills_snap = s_snap;
-            harness.evolve_after_generation(&HarnessEvolutionRequest {
+            let evo = harness.evolve_after_generation(&HarnessEvolutionRequest {
                 generation: gen_id,
                 gen_dir: &gen_dir,
                 groups: &groups,
@@ -696,7 +756,14 @@ impl<'a> Orchestrator<'a> {
                 engine: self.engine,
                 verifier: self.verifier,
             })?;
+            cand_harness_snap = evo.harness_snapshot_path;
+            cand_skills_snap = evo.skills_snapshot_path;
         } else if let Some(lib) = skill_lib.as_mut() {
+            if skills_path.is_file() {
+                let pre_snap = gen_dir.join("pre_step").join("skills_snapshot.jsonl");
+                SkillLibrary::load(&skills_path)?.snapshot_to(&pre_snap)?;
+                prev_skills_snap = Some(pre_snap);
+            }
             let executor = DefaultToolExecutor::default();
             let mut promoted_any = 0usize;
             for (task, samples) in &groups {
@@ -743,7 +810,9 @@ impl<'a> Orchestrator<'a> {
                 self.cfg.skills.min_transfer_win_rate,
             );
             lib.save_atomic(&skills_path)?;
-            lib.snapshot_to(&gen_dir.join("skills_snapshot.jsonl"))?;
+            let snap = gen_dir.join("skills_snapshot.jsonl");
+            lib.snapshot_to(&snap)?;
+            cand_skills_snap = Some(snap);
         }
 
         let rlhf_enqueued = if self.cfg.rlhf.enabled {
@@ -836,6 +905,8 @@ impl<'a> Orchestrator<'a> {
                 parent_generation,
                 status: GenerationStatus::Accepted,
                 adapter_path: Some(train_metrics.adapter_path.clone()),
+                harness_state_path: cand_harness_snap,
+                skills_snapshot_path: cand_skills_snap,
                 config_hash,
                 metrics: candidate_metrics.clone(),
                 notes: format!("accepted (delta={:+.4})", decision.overall_delta),
@@ -850,12 +921,16 @@ impl<'a> Orchestrator<'a> {
             if let Some(harness) = self.harness {
                 let _ = harness
                     .restore_snapshots(prev_harness_snap.as_deref(), prev_skills_snap.as_deref());
+            } else if self.cfg.skills.enabled {
+                let _ = restore_or_remove_file(prev_skills_snap.as_deref(), &skills_path);
             }
             let entry = LedgerEntry {
                 generation: gen_id,
                 parent_generation,
                 status: GenerationStatus::Failed,
                 adapter_path: Some(train_metrics.adapter_path.clone()),
+                harness_state_path: cand_harness_snap,
+                skills_snapshot_path: cand_skills_snap,
                 config_hash,
                 metrics: candidate_metrics.clone(),
                 notes: decision.reasons.join("; "),

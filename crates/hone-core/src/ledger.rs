@@ -23,6 +23,10 @@ pub struct LedgerEntry {
     pub parent_generation: Option<u64>,
     pub status: GenerationStatus,
     pub adapter_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_state_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills_snapshot_path: Option<PathBuf>,
     pub config_hash: String,
     pub metrics: AggregatedMetrics,
     pub notes: String,
@@ -33,6 +37,10 @@ pub struct LedgerEntry {
 pub struct ActiveState {
     pub generation: u64,
     pub adapter_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_state_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills_snapshot_path: Option<PathBuf>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -121,6 +129,8 @@ impl GenerationLedger {
             let state = ActiveState {
                 generation: entry.generation,
                 adapter_path: entry.adapter_path.clone(),
+                harness_state_path: entry.harness_state_path.clone(),
+                skills_snapshot_path: entry.skills_snapshot_path.clone(),
                 updated_at: entry.timestamp,
             };
             self.write_active_atomic(&state)?;
@@ -150,6 +160,8 @@ impl GenerationLedger {
         let new_state = ActiveState {
             generation: target_generation,
             adapter_path: target.adapter_path.clone(),
+            harness_state_path: target.harness_state_path.clone(),
+            skills_snapshot_path: target.skills_snapshot_path.clone(),
             updated_at: now,
         };
         self.write_active_atomic(&new_state)?;
@@ -159,6 +171,8 @@ impl GenerationLedger {
             parent_generation: prev_active.map(|a| a.generation),
             status: GenerationStatus::RolledBack,
             adapter_path: target.adapter_path,
+            harness_state_path: target.harness_state_path,
+            skills_snapshot_path: target.skills_snapshot_path,
             config_hash: target.config_hash,
             metrics: target.metrics,
             notes: reason.into(),
@@ -230,6 +244,8 @@ mod tests {
             parent_generation: parent,
             status,
             adapter_path: adapter.map(PathBuf::from),
+            harness_state_path: None,
+            skills_snapshot_path: None,
             config_hash: format!("hash-{generation}"),
             metrics: AggregatedMetrics::default(),
             notes: format!("gen {generation}"),
@@ -302,5 +318,39 @@ mod tests {
 
         assert!(ledger.rollback(1, "not accepted").is_err());
         assert!(ledger.rollback(99, "missing").is_err());
+    }
+
+    #[test]
+    fn legacy_v01_ledger_loads_and_rollback_preserves_snapshots() {
+        let dir = TempDir::new().unwrap();
+        let ledger = GenerationLedger::open(dir.path()).unwrap();
+
+        // Legacy v0.1 TOML without harness/skills snapshot fields must still parse.
+        let legacy_toml = "generation = 0\nupdated_at = \"2026-01-01T00:00:00Z\"\n";
+        fs::write(ledger.active_path(), legacy_toml).unwrap();
+        let parsed = ledger.read_active().unwrap().unwrap();
+        assert_eq!(parsed.generation, 0);
+        assert_eq!(parsed.harness_state_path, None);
+        assert_eq!(parsed.skills_snapshot_path, None);
+
+        let mut g1 = sample_entry(1, Some(0), GenerationStatus::Accepted, Some("adapters/g1"));
+        g1.harness_state_path = Some(PathBuf::from("gen_1/harness_state.json"));
+        g1.skills_snapshot_path = Some(PathBuf::from("gen_1/skills_snapshot.jsonl"));
+        ledger.record_generation(&g1).unwrap();
+
+        let mut g2 = sample_entry(2, Some(1), GenerationStatus::Accepted, Some("adapters/g2"));
+        g2.harness_state_path = Some(PathBuf::from("gen_2/harness_state.json"));
+        g2.skills_snapshot_path = Some(PathBuf::from("gen_2/skills_snapshot.jsonl"));
+        ledger.record_generation(&g2).unwrap();
+
+        let rolled = ledger.rollback(1, "harness regression").unwrap();
+        assert_eq!(
+            rolled.harness_state_path,
+            Some(PathBuf::from("gen_1/harness_state.json"))
+        );
+        assert_eq!(
+            rolled.skills_snapshot_path,
+            Some(PathBuf::from("gen_1/skills_snapshot.jsonl"))
+        );
     }
 }

@@ -376,11 +376,22 @@ impl HarnessDriver for RecursiveHarness {
             } else {
                 verifier.verify(task, &best.rollout)
             };
+            let (rollout, report) = if cfg.search.compress_think && report.hard_pass {
+                hone_core::search::compress_think_trace(
+                    task,
+                    &best.rollout,
+                    &report,
+                    cfg.search.max_distilled_think_tokens,
+                    verifier,
+                )
+            } else {
+                (best.rollout, report)
+            };
             let used_harness = best.edit.is_some()
                 || !base_state.system_prompt_prefix.is_empty()
                 || !base_state.active_skill_ids.is_empty();
             Ok(HarnessRolloutOutcome {
-                rollout: best.rollout,
+                rollout,
                 report,
                 used_harness,
                 winning_edit_summary,
