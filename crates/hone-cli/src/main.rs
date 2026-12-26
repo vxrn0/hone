@@ -664,11 +664,12 @@ fn print_step_summary(summary: &StepSummary, json_out: bool) -> Result<()> {
         }
         if let Some(ps) = &summary.propose_stats {
             println!(
-                "  proposed: accepted={}/{} (invalid={}, dup={}, off_frontier={})",
+                "  proposed: accepted={}/{} (invalid={}, dup={}, gaming={}, off_frontier={})",
                 ps.accepted,
                 ps.attempted,
                 ps.dropped_invalid,
                 ps.dropped_duplicate,
+                ps.dropped_gaming,
                 ps.dropped_frontier
             );
         }
@@ -937,12 +938,13 @@ fn cmd_propose(
         );
     } else {
         println!(
-            "Proposed {}/{} task(s) (attempted={}, invalid={}, duplicate={}, off_frontier={}) -> {}",
+            "Proposed {}/{} task(s) (attempted={}, invalid={}, duplicate={}, gaming={}, off_frontier={}) -> {}",
             result.stats.accepted,
             count,
             result.stats.attempted,
             result.stats.dropped_invalid,
             result.stats.dropped_duplicate,
+            result.stats.dropped_gaming,
             result.stats.dropped_frontier,
             out_path.display()
         );

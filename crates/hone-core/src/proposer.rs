@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::InferenceConfig;
 use crate::inference::{run_task_rollout, DefaultToolExecutor, GenerateRequest, InferenceEngine};
 use crate::types::{
-    split_think_and_answer, OutputFormat, SandboxApplyMode, SandboxSpec, Task, TaskConstraints,
-    TaskDomain, ToolDefinition, VerifierPipeline,
+    split_think_and_answer, OutputFormat, Rollout, SandboxApplyMode, SandboxSpec, Task,
+    TaskConstraints, TaskDomain, ToolDefinition, VerifierPipeline,
 };
 
 /// Generation strategy used by the self-play task proposer.
@@ -43,6 +43,8 @@ pub struct ProposeStats {
     pub dropped_duplicate: usize,
     pub dropped_invalid: usize,
     pub dropped_frontier: usize,
+    #[serde(default)]
+    pub dropped_gaming: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -262,13 +264,13 @@ pub fn build_proposer_prompt(domain: TaskDomain, seed: Option<&Task>, index: usi
 
     let schema_hint = match domain {
         TaskDomain::StrictIf => {
-            r#"Return ONLY a JSON object: {"prompt":"...","required_keys":["key1","key2"]}. The prompt must ask for a JSON object containing all required_keys."#
+            r#"Return ONLY a JSON object: {"prompt":"...","required_keys":["key1","key2"]}. Example: {"prompt":"Return a JSON object with keys city and country for Japan.","required_keys":["city","country"]}"#
         }
         TaskDomain::Reasoning => {
-            r#"Return ONLY a JSON object: {"prompt":"...","expected_answer":"..."}. The prompt must ask for the final answer wrapped in <answer>...</answer>, and expected_answer must be exact and verifiable."#
+            r#"Return ONLY a JSON object: {"prompt":"...","expected_answer":"..."}. Wrap answer request in <answer>...</answer>. Example: {"prompt":"A box has 7 rows of 8 apples. How many total? Wrap in <answer>...</answer>.","expected_answer":"56"}"#
         }
         TaskDomain::Code => {
-            r#"Return ONLY a JSON object: {"prompt":"...","test_code":"from solution import *\nassert ..."}. Provide a Python function task and deterministic assert tests."#
+            r#"Return ONLY a JSON object: {"prompt":"...","test_code":"from solution import *\nassert ..."}. Tests must fail on an empty stub solution. Example: {"prompt":"Write Python function square(n) returning n*n.","test_code":"from solution import square\nassert square(3) == 9\nassert square(-4) == 16"}"#
         }
         TaskDomain::ToolUse => {
             r#"Return ONLY a JSON object: {"prompt":"...","tools":[{"name":"tool_name","description":"...","parameters":{"type":"object","properties":{}},"mock_result":"{...}"}],"required_tools":["tool_name"]}. Provide at least one callable tool with deterministic mock_result."#
@@ -582,6 +584,30 @@ pub fn propose_tasks(
         seen.insert(norm);
         stats.validated += 1;
 
+        // Real negative sandbox anti-gaming check: a code task's test suite must FAIL
+        // when run against an empty stub solution (`pass`).
+        if candidate.domain == TaskDomain::Code && candidate.sandbox.is_some() {
+            let stub_rollout = Rollout {
+                task_id: candidate.id.clone(),
+                prompt: candidate.prompt.clone(),
+                raw_output: "```python\npass\n```".to_string(),
+                think_text: None,
+                answer_text: "```python\npass\n```".to_string(),
+                tool_calls: Vec::new(),
+                turns: 1,
+                transcript: Vec::new(),
+                think_tokens: 0,
+                answer_tokens: 3,
+                mean_logprob: None,
+                token_ids: None,
+                token_logprobs: None,
+            };
+            if verifier.verify(&candidate, &stub_rollout).hard_pass {
+                stats.dropped_gaming += 1;
+                continue;
+            }
+        }
+
         if req.filter_frontier && req.verify_samples > 0 {
             let mut passes = 0usize;
             for sample_idx in 0..req.verify_samples {
@@ -714,5 +740,67 @@ mod tests {
         let evo = build_evolution_prompt(TaskDomain::Code, &seed, 1);
         assert!(evo.to_ascii_lowercase().contains("propose one novel"));
         assert!(evo.contains("Write add(a, b)."));
+    }
+
+    #[test]
+    fn propose_tasks_drops_vacuous_code_tests_passing_on_empty_stub() {
+        struct GamedProposerEngine;
+        impl InferenceEngine for GamedProposerEngine {
+            fn name(&self) -> &str {
+                "gamed_proposer"
+            }
+            fn lora_capability(&self) -> crate::inference::LoraCapability {
+                crate::inference::LoraCapability::None
+            }
+            fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+            fn generate(
+                &self,
+                _req: &GenerateRequest,
+            ) -> Result<crate::inference::GenerateResponse> {
+                Ok(crate::inference::GenerateResponse {
+                    raw_output: r#"{"prompt":"Write python function f() returning True.","test_code":"def f():\n    return True\nassert f() == True"}"#.to_string(),
+                    tool_calls: Vec::new(),
+                    mean_logprob: None,
+                    token_ids: None,
+                    token_logprobs: None,
+                })
+            }
+        }
+
+        struct PassesStubVerifier;
+        impl VerifierPipeline for PassesStubVerifier {
+            fn verify(&self, task: &Task, _rollout: &Rollout) -> crate::types::VerificationReport {
+                crate::types::VerificationReport {
+                    task_id: task.id.clone(),
+                    overall_reward: 1.0,
+                    hard_pass: true,
+                    outcomes: Vec::new(),
+                    sub_metrics: Default::default(),
+                }
+            }
+        }
+
+        let res = propose_tasks(
+            &ProposeRequest {
+                count: 1,
+                domain: TaskDomain::Code,
+                mode: ProposeMode::Scratch,
+                seed_tasks: &[],
+                evolve_seeds: &[],
+                existing_train: &[],
+                existing_eval: &[],
+                generation: 1,
+                verify_samples: 0,
+                filter_frontier: false,
+            },
+            &InferenceConfig::default(),
+            &GamedProposerEngine,
+            &PassesStubVerifier,
+        )
+        .unwrap();
+        assert!(res.tasks.is_empty());
+        assert!(res.stats.dropped_gaming >= 1);
     }
 }
