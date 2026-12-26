@@ -22,6 +22,10 @@ use crate::inference::{run_task_rollout, DefaultToolExecutor, InferenceEngine, L
 use crate::ledger::{GenerationLedger, GenerationStatus, LedgerEntry};
 use crate::proposer::{propose_tasks, ProposeRequest};
 use crate::setup::RuntimeManager;
+use crate::skills::{
+    evaluate_transfer_gate, extract_candidate_skill, inject_skills_into_task, SkillLibrary,
+    SkillStatus,
+};
 use crate::types::{
     aggregate_reports, load_tasks_jsonl, AggregatedMetrics, ChatMessage, Rollout, Task,
     VerificationReport, VerifierPipeline,
@@ -296,8 +300,27 @@ pub fn collect_train_groups(
     engine: &dyn InferenceEngine,
     verifier: &dyn VerifierPipeline,
 ) -> Result<Vec<RolloutGroup>> {
+    collect_train_groups_with_skills(cfg, tasks, engine, verifier, None)
+}
+
+/// Collects rollout groups, optionally injecting retrieved skills during rollout while
+/// keeping the original bare `Task` on each group for weight distillation.
+pub fn collect_train_groups_with_skills(
+    cfg: &HoneConfig,
+    tasks: &[Task],
+    engine: &dyn InferenceEngine,
+    verifier: &dyn VerifierPipeline,
+    skills: Option<&SkillLibrary>,
+) -> Result<Vec<RolloutGroup>> {
     let executor = DefaultToolExecutor::default();
     run_parallel(tasks, cfg.inference.concurrency, |_, task| {
+        let rollout_task = match skills {
+            Some(lib) if cfg.skills.enabled => {
+                let retrieved = lib.retrieve(task, cfg.skills.top_k);
+                inject_skills_into_task(task, &retrieved)
+            }
+            _ => task.clone(),
+        };
         let mut samples = Vec::new();
         let mut reports = Vec::new();
         let mut sample_idx = 0usize;
@@ -305,9 +328,22 @@ pub fn collect_train_groups(
 
         for _ in 0..max_attempts {
             for _ in 0..cfg.inference.samples_per_task {
-                let (rollout, report) = run_rollout_with_reflection(
-                    task, cfg, sample_idx, engine, verifier, &executor,
+                let (mut rollout, report) = run_rollout_with_reflection(
+                    &rollout_task,
+                    cfg,
+                    sample_idx,
+                    engine,
+                    verifier,
+                    &executor,
                 )?;
+                // Always verify and attribute against the bare task.
+                let report = if rollout_task.system_prompt != task.system_prompt {
+                    rollout.task_id = task.id.clone();
+                    rollout.prompt = task.prompt.clone();
+                    verifier.verify(task, &rollout)
+                } else {
+                    report
+                };
                 sample_idx += 1;
                 reports.push(report.clone());
                 samples.push((rollout, report));
@@ -567,9 +603,71 @@ impl<'a> Orchestrator<'a> {
         let curriculum_path = self.cfg.work_dir.join(CURRICULUM_FILENAME);
         let mut curriculum = CurriculumTracker::load(&curriculum_path)?;
         let selected_tasks = curriculum.select_batch(&train_tasks, gen_id, max_train_tasks);
-        let groups = collect_train_groups(self.cfg, &selected_tasks, self.engine, self.verifier)?;
+        let skills_path = self.cfg.skills.resolved_library_path(&self.cfg.work_dir);
+        let mut skill_lib = if self.cfg.skills.enabled {
+            Some(SkillLibrary::load(&skills_path)?)
+        } else {
+            None
+        };
+        let groups = collect_train_groups_with_skills(
+            self.cfg,
+            &selected_tasks,
+            self.engine,
+            self.verifier,
+            skill_lib.as_ref(),
+        )?;
         curriculum.record_groups(gen_id, &groups);
         curriculum.save_atomic(&curriculum_path)?;
+
+        if let Some(lib) = skill_lib.as_mut() {
+            let executor = DefaultToolExecutor::default();
+            let mut promoted_any = 0usize;
+            for (task, samples) in &groups {
+                if promoted_any >= 2 {
+                    break;
+                }
+                let Some((best_rollout, best_report)) = samples
+                    .iter()
+                    .filter(|(_, rep)| rep.hard_pass)
+                    .max_by(|a, b| a.1.overall_reward.total_cmp(&b.1.overall_reward))
+                else {
+                    continue;
+                };
+                if let Some(mut candidate) =
+                    extract_candidate_skill(task, best_rollout, best_report, gen_id)
+                {
+                    let heldout: Vec<Task> = train_tasks
+                        .iter()
+                        .filter(|t| t.id != task.id)
+                        .take(self.cfg.skills.transfer_eval_tasks)
+                        .cloned()
+                        .collect();
+                    let outcome = evaluate_transfer_gate(
+                        &candidate,
+                        &heldout,
+                        &self.cfg.inference,
+                        self.engine,
+                        self.verifier,
+                        &executor,
+                    )?;
+                    if outcome.promoted {
+                        candidate.status = SkillStatus::Active;
+                        candidate.transfer_wins = outcome.improved_tasks as u64;
+                        candidate.transfer_trials = outcome.evaluated_tasks as u64;
+                        lib.upsert(candidate);
+                        promoted_any += 1;
+                    }
+                }
+            }
+            lib.prune(
+                gen_id,
+                self.cfg.skills.max_skills,
+                self.cfg.skills.stale_after_generations,
+                self.cfg.skills.min_transfer_win_rate,
+            );
+            lib.save_atomic(&skills_path)?;
+            lib.snapshot_to(&gen_dir.join("skills_snapshot.jsonl"))?;
+        }
 
         let replay_pool = ReplayBuffer::load(&self.cfg.data.replay_buffer_path)?;
         let curation = curate_batch_v2(

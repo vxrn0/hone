@@ -19,6 +19,7 @@ use hone_core::ledger::GenerationLedger;
 use hone_core::orchestrator::{Orchestrator, StepSummary};
 use hone_core::proposer::{propose_tasks, ProposeRequest};
 use hone_core::setup::{build_setup_plan, execute_setup_plan};
+use hone_core::skills::SkillLibrary;
 use hone_core::tiering::plan_memory_tiers;
 use hone_core::types::{
     estimate_tokens, load_tasks_jsonl, split_think_and_answer, Rollout, Task, TaskDomain,
@@ -135,6 +136,11 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect or prune the transfer-gated skill library
+    Skills {
+        #[command(subcommand)]
+        action: SkillsAction,
+    },
     /// Score completions from stdin JSON using configured verifiers
     #[command(name = "__score", hide = true)]
     Score {
@@ -177,6 +183,34 @@ enum DatasetAction {
     List,
     /// Download and convert a preset or HuggingFace dataset repo into Hone JSONL tasks
     Pull(Box<DatasetPullArgs>),
+}
+
+#[derive(Debug, Subcommand)]
+enum SkillsAction {
+    /// List skills in the episodic skill library
+    List {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect a single skill by ID
+    Inspect {
+        id: String,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Prune stale or regressive skills from the library
+    Prune {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -251,6 +285,15 @@ fn main() -> Result<()> {
             overwrite,
             json,
         ),
+        Commands::Skills { action } => match action {
+            SkillsAction::List { config, all, json } => {
+                cmd_skills_list(config.as_deref(), all, json)
+            }
+            SkillsAction::Inspect { id, config, json } => {
+                cmd_skills_inspect(&id, config.as_deref(), json)
+            }
+            SkillsAction::Prune { config, json } => cmd_skills_prune(config.as_deref(), json),
+        },
         Commands::Score { config } => cmd_score(config.as_deref()),
     }
 }
@@ -768,6 +811,97 @@ fn cmd_propose(
             result.stats.dropped_duplicate,
             result.stats.dropped_frontier,
             out_path.display()
+        );
+    }
+    Ok(())
+}
+
+fn cmd_skills_list(config: Option<&Path>, show_all: bool, json_out: bool) -> Result<()> {
+    let (cfg, _) = load_config(config)?;
+    let path = cfg.skills.resolved_library_path(&cfg.work_dir);
+    let lib = SkillLibrary::load(&path)?;
+    let skills: Vec<_> = if show_all {
+        lib.all_skills().iter().collect()
+    } else {
+        lib.active_skills().collect()
+    };
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&skills)?);
+        return Ok(());
+    }
+    if skills.is_empty() {
+        println!("No skills stored in {}.", path.display());
+        return Ok(());
+    }
+    for skill in skills {
+        println!(
+            "  {} v{} [{:?}/{:?}] wins={}/{}  {}",
+            skill.id,
+            skill.version,
+            skill.status,
+            skill.kind,
+            skill.transfer_wins,
+            skill.transfer_trials,
+            skill.title
+        );
+    }
+    Ok(())
+}
+
+fn cmd_skills_inspect(id: &str, config: Option<&Path>, json_out: bool) -> Result<()> {
+    let (cfg, _) = load_config(config)?;
+    let path = cfg.skills.resolved_library_path(&cfg.work_dir);
+    let lib = SkillLibrary::load(&path)?;
+    let Some(skill) = lib.get(id) else {
+        bail!("skill '{id}' not found in {}", path.display());
+    };
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(skill)?);
+    } else {
+        println!(
+            "{} v{} ({:?}, {:?}, domain={:?})",
+            skill.id, skill.version, skill.status, skill.kind, skill.domain
+        );
+        println!("title:    {}", skill.title);
+        println!(
+            "transfer: {}/{} ({:.1}%)",
+            skill.transfer_wins,
+            skill.transfer_trials,
+            skill.win_rate() * 100.0
+        );
+        println!("tags:     {}", skill.tags.join(", "));
+        println!("content:\n{}", skill.content);
+    }
+    Ok(())
+}
+
+fn cmd_skills_prune(config: Option<&Path>, json_out: bool) -> Result<()> {
+    let (cfg, _) = load_config(config)?;
+    let path = cfg.skills.resolved_library_path(&cfg.work_dir);
+    let ledger = GenerationLedger::open(&cfg.work_dir)?;
+    let current_gen = ledger.next_generation_id()?.saturating_sub(1);
+    let mut lib = SkillLibrary::load(&path)?;
+    let pruned = lib.prune(
+        current_gen,
+        cfg.skills.max_skills,
+        cfg.skills.stale_after_generations,
+        cfg.skills.min_transfer_win_rate,
+    );
+    lib.save_atomic(&path)?;
+    let remaining = lib.active_skills().count();
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "pruned": pruned,
+                "active_remaining": remaining,
+                "path": path.display().to_string(),
+            }))?
+        );
+    } else {
+        println!(
+            "Pruned {pruned} skill(s); {remaining} active remaining in {}",
+            path.display()
         );
     }
     Ok(())
