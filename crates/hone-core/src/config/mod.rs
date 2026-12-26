@@ -186,6 +186,8 @@ pub struct HoneConfig {
     pub verifiers: VerifiersConfig,
     #[serde(default)]
     pub skills: SkillsConfig,
+    #[serde(default)]
+    pub harness: HarnessConfig,
 }
 
 impl Default for HoneConfig {
@@ -201,6 +203,7 @@ impl Default for HoneConfig {
             hardware: HardwareConfig::default(),
             verifiers: VerifiersConfig::default(),
             skills: SkillsConfig::default(),
+            harness: HarnessConfig::default(),
         }
     }
 }
@@ -260,6 +263,7 @@ impl HoneConfig {
         self.hardware.validate()?;
         self.verifiers.validate()?;
         self.skills.validate()?;
+        self.harness.validate()?;
         Ok(())
     }
 

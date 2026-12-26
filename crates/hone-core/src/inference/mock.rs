@@ -141,12 +141,18 @@ impl InferenceEngine for MockInferenceEngine {
     }
 
     fn generate(&self, req: &GenerateRequest) -> Result<GenerateResponse> {
-        if req
-            .prompt
-            .to_ascii_lowercase()
-            .contains("propose one novel")
-        {
-            let lower = req.prompt.to_ascii_lowercase();
+        let prompt_lower = req.prompt.to_ascii_lowercase();
+        if prompt_lower.contains("propose harness edits") {
+            return Ok(GenerateResponse {
+                raw_output: r#"[{"kind":"system_prompt_hint","value":"Verify exact output format and schema constraints before responding.","rationale":"reduces formatting failures"}]"#.to_string(),
+                tool_calls: Vec::new(),
+                mean_logprob: Some(-0.1),
+                token_ids: Some(vec![1, 2, 3]),
+                token_logprobs: Some(vec![-0.1, -0.1, -0.1]),
+            });
+        }
+        if prompt_lower.contains("propose one novel") {
+            let lower = prompt_lower;
             let id = &req.task_id;
             let body = if lower.contains("domain reasoning") {
                 format!(

@@ -5,6 +5,7 @@ pub mod dataset;
 pub mod doctor;
 pub mod gate;
 pub mod hardware;
+pub mod harness_hook;
 pub mod inference;
 pub mod ledger;
 pub mod orchestrator;

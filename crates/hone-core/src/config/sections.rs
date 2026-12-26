@@ -454,6 +454,54 @@ impl SkillsConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HarnessConfig {
+    pub enabled: bool,
+    pub state_path: Option<PathBuf>,
+    pub propose_candidates: usize,
+    pub probe_samples: usize,
+    pub promote_min_wins: usize,
+    pub use_verifier_in_probe: bool,
+    pub distill_to_bare_model: bool,
+}
+
+impl Default for HarnessConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            state_path: None,
+            propose_candidates: 2,
+            probe_samples: 1,
+            promote_min_wins: 2,
+            use_verifier_in_probe: true,
+            distill_to_bare_model: true,
+        }
+    }
+}
+
+impl HarnessConfig {
+    /// Returns the explicit `harness.state_path` if set, otherwise `<work_dir>/harness_state.json`.
+    pub fn resolved_state_path(&self, work_dir: &Path) -> PathBuf {
+        self.state_path
+            .clone()
+            .unwrap_or_else(|| work_dir.join("harness_state.json"))
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.propose_candidates == 0 {
+            bail!("config.harness.propose_candidates must be greater than 0");
+        }
+        if self.probe_samples == 0 {
+            bail!("config.harness.probe_samples must be greater than 0");
+        }
+        if self.promote_min_wins == 0 {
+            bail!("config.harness.promote_min_wins must be greater than 0");
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
