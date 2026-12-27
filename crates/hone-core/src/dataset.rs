@@ -344,10 +344,18 @@ fn map_mbpp_row(row: &Value, default_id: &str) -> Option<Task> {
         None
     };
 
+    let first_test = tests.first().map(|s| s.trim()).filter(|s| !s.is_empty());
+    let prompt_with_example = match first_test {
+        Some(example) => format!(
+            "{prompt}\nExample test:\n{example}\nReturn only a ```python ... ``` code block."
+        ),
+        None => format!("{prompt}\nReturn only a ```python ... ``` code block."),
+    };
+
     Some(Task {
         id: task_id,
         domain: TaskDomain::Code,
-        prompt: format!("{prompt}\nReturn only a ```python ... ``` code block."),
+        prompt: prompt_with_example,
         system_prompt: None,
         messages: Vec::new(),
         tools: Vec::new(),
@@ -704,6 +712,7 @@ mod tests {
         let code_task = map_hf_row(&mbpp, "mbpp_0", TaskDomain::Code, find_preset("code")).unwrap();
         assert_eq!(code_task.id, "mbpp_2");
         assert_eq!(code_task.domain, TaskDomain::Code);
+        assert!(code_task.prompt.contains("assert add(2, 3) == 5"));
         let sandbox = code_task.sandbox.unwrap();
         assert_eq!(sandbox.target_file.as_deref(), Some("solution.py"));
         let test_src = &sandbox.test_files["test_solution.py"];
