@@ -11,7 +11,9 @@ use tempfile::tempdir;
 
 use crate::hardware::AcceleratorKind;
 
-const GITHUB_TIMEOUT: Duration = Duration::from_secs(300);
+const GITHUB_API_TIMEOUT: Duration = Duration::from_secs(60);
+const GITHUB_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const GITHUB_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(1800);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -392,8 +394,14 @@ pub fn install_github_release(
     arch: &str,
     accelerator: AcceleratorKind,
 ) -> Result<PathBuf> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(GITHUB_TIMEOUT))
+    let api_agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(GITHUB_API_TIMEOUT))
+        .build()
+        .into();
+    let download_agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(GITHUB_CONNECT_TIMEOUT))
+        .timeout_recv_response(Some(GITHUB_API_TIMEOUT))
+        .timeout_recv_body(Some(GITHUB_DOWNLOAD_TIMEOUT))
         .build()
         .into();
 
@@ -401,7 +409,7 @@ pub fn install_github_release(
     let mut tried_tags = Vec::new();
     let mut resolved: Option<(String, GithubAsset, Option<GithubAsset>)> = None;
 
-    if let Ok(latest) = fetch_github_json::<GithubRelease>(&agent, &latest_url) {
+    if let Ok(latest) = fetch_github_json::<GithubRelease>(&api_agent, &latest_url) {
         if !latest.draft {
             if let Some(asset) =
                 select_release_asset(&latest.assets, asset_kind, os, arch, accelerator)
@@ -417,7 +425,7 @@ pub fn install_github_release(
 
     if resolved.is_none() {
         let list_url = format!("https://api.github.com/repos/{repo}/releases?per_page=10");
-        let releases: Vec<GithubRelease> = fetch_github_json(&agent, &list_url)?;
+        let releases: Vec<GithubRelease> = fetch_github_json(&api_agent, &list_url)?;
         if let Some((release, asset)) =
             select_release_and_asset(&releases, asset_kind, os, arch, accelerator)
         {
@@ -444,9 +452,11 @@ pub fn install_github_release(
         )
     })?;
 
+    // Stage all downloads, SHA-256 checks, and extractions in a temp dir before touching dest_dir,
+    // so an interrupted companion download never leaves a broken binary that satisfies future checks.
     let tmp = tempdir().context("failed to create temporary directory for release download")?;
     let archive_path = tmp.path().join(&asset.name);
-    download_and_verify_asset(&agent, &asset, &archive_path)?;
+    download_and_verify_asset(&download_agent, &asset, &archive_path)?;
 
     let extract_dir = tmp.path().join("extracted");
     fs::create_dir_all(&extract_dir)
@@ -460,26 +470,30 @@ pub fn install_github_release(
         )
     })?;
 
+    let companion_dir = if let Some(companion) = companion_asset {
+        let companion_archive = tmp.path().join(&companion.name);
+        download_and_verify_asset(&download_agent, &companion, &companion_archive)?;
+        let dir = tmp.path().join("extracted_companion");
+        fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
+        extract_archive(&companion_archive, &dir)?;
+        Some(dir)
+    } else {
+        None
+    };
+
     fs::create_dir_all(dest_dir)
         .with_context(|| format!("failed to create destination dir {}", dest_dir.display()))?;
-    let dest_bin = dest_dir.join(exe_file_name(binary_name));
-    copy_executable(&found_bin, &dest_bin)?;
 
-    // Copy sibling shared libraries (e.g. libllama.so*, libggml*.so*, *.dylib, *.dll, *.metal).
+    // Copy sibling and companion shared libraries before installing the executable itself last.
     if let Some(bin_dir) = found_bin.parent() {
         copy_sibling_runtime_libs(bin_dir, dest_dir)?;
     }
-
-    // Download and unpack companion CUDA runtime libraries (e.g. libcudart.so*, libcublas*.so*).
-    if let Some(companion) = companion_asset {
-        let companion_archive = tmp.path().join(&companion.name);
-        download_and_verify_asset(&agent, &companion, &companion_archive)?;
-        let companion_dir = tmp.path().join("extracted_companion");
-        fs::create_dir_all(&companion_dir)
-            .with_context(|| format!("failed to create {}", companion_dir.display()))?;
-        extract_archive(&companion_archive, &companion_dir)?;
-        copy_runtime_libs_recursive(&companion_dir, dest_dir)?;
+    if let Some(dir) = companion_dir {
+        copy_runtime_libs_recursive(&dir, dest_dir)?;
     }
+
+    let dest_bin = dest_dir.join(exe_file_name(binary_name));
+    copy_executable(&found_bin, &dest_bin)?;
 
     Ok(dest_bin)
 }
