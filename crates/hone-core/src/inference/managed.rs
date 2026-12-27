@@ -125,6 +125,19 @@ pub struct ManagedServerEngine {
     startup_lock: Mutex<()>,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn prepend_library_path(dir: &Path, existing: Option<std::ffi::OsString>) -> std::ffi::OsString {
+    let mut entries = vec![dir.to_path_buf()];
+    if let Some(prev) = &existing {
+        for path in std::env::split_paths(prev) {
+            if path != dir && !path.as_os_str().is_empty() {
+                entries.push(path);
+            }
+        }
+    }
+    std::env::join_paths(entries).unwrap_or_else(|_| dir.as_os_str().to_os_string())
+}
+
 impl ManagedServerEngine {
     pub fn new(
         profile: Box<dyn ServerProfile>,
@@ -224,19 +237,34 @@ impl ManagedServerEngine {
             .try_clone()
             .context("failed to clone server log handle")?;
 
-        Command::new(&spec.program)
-            .args(&spec.args)
+        let mut cmd = Command::new(&spec.program);
+        cmd.args(&spec.args)
             .envs(&spec.env)
             .stdout(Stdio::from(stdout_file))
-            .stderr(Stdio::from(stderr_file))
-            .spawn()
-            .with_context(|| {
-                format!(
-                    "failed to spawn {} ({})",
-                    self.profile.engine_name(),
-                    spec.program.display()
-                )
-            })
+            .stderr(Stdio::from(stderr_file));
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(parent) = spec.program.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let var = if cfg!(target_os = "macos") {
+                "DYLD_LIBRARY_PATH"
+            } else {
+                "LD_LIBRARY_PATH"
+            };
+            let existing = spec
+                .env
+                .get(var)
+                .map(std::ffi::OsString::from)
+                .or_else(|| std::env::var_os(var));
+            cmd.env(var, prepend_library_path(parent, existing));
+        }
+
+        cmd.spawn().with_context(|| {
+            format!(
+                "failed to spawn {} ({})",
+                self.profile.engine_name(),
+                spec.program.display()
+            )
+        })
     }
 
     fn wait_for_ready(&self) -> Result<()> {
@@ -700,6 +728,28 @@ mod tests {
         assert!(
             payload.get("logprobs").is_none(),
             "unexpected logprobs in payload: {payload}"
+        );
+    }
+
+    #[test]
+    fn prepend_library_path_prepends_and_deduplicates() {
+        let dir = Path::new("/opt/hone/bin");
+        assert_eq!(
+            prepend_library_path(dir, None),
+            std::ffi::OsString::from("/opt/hone/bin")
+        );
+
+        let existing =
+            std::env::join_paths(["/usr/lib", "/opt/hone/bin", "/usr/local/lib"]).unwrap();
+        let merged: Vec<PathBuf> =
+            std::env::split_paths(&prepend_library_path(dir, Some(existing))).collect();
+        assert_eq!(
+            merged,
+            vec![
+                PathBuf::from("/opt/hone/bin"),
+                PathBuf::from("/usr/lib"),
+                PathBuf::from("/usr/local/lib"),
+            ]
         );
     }
 }

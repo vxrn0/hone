@@ -110,7 +110,87 @@ fn verify_file_sha256(asset_name: &str, expected_digest: Option<&str>, path: &Pa
 struct GithubRelease {
     tag_name: String,
     #[serde(default)]
+    draft: bool,
+    #[serde(default)]
     assets: Vec<GithubAsset>,
+}
+
+fn fetch_github_json<T: serde::de::DeserializeOwned>(agent: &ureq::Agent, url: &str) -> Result<T> {
+    let mut req = agent
+        .get(url)
+        .header("User-Agent", "hone-setup")
+        .header("Accept", "application/vnd.github+json");
+    if let Ok(token) = std::env::var("GITHUB_TOKEN").or_else(|_| std::env::var("GH_TOKEN")) {
+        let trimmed = token.trim();
+        if !trimmed.is_empty() {
+            req = req.header("Authorization", &format!("Bearer {trimmed}"));
+        }
+    }
+
+    let mut resp = req
+        .call()
+        .with_context(|| format!("failed to query GitHub release metadata at {url}"))?;
+    resp.body_mut()
+        .read_json()
+        .with_context(|| format!("failed to parse GitHub release JSON from {url}"))
+}
+
+fn select_release_and_asset<'a>(
+    releases: &'a [GithubRelease],
+    kind: ReleaseAssetKind,
+    os: &str,
+    arch: &str,
+    accelerator: AcceleratorKind,
+) -> Option<(&'a GithubRelease, &'a GithubAsset)> {
+    for release in releases {
+        if release.draft {
+            continue;
+        }
+        if let Some(asset) = select_release_asset(&release.assets, kind, os, arch, accelerator) {
+            return Some((release, asset));
+        }
+    }
+    None
+}
+
+/// Selects a companion runtime library archive (such as llama.cpp's `cudart-llama-*` bundle)
+/// required by a matched primary release archive.
+pub fn select_companion_runtime_asset<'a>(
+    assets: &'a [GithubAsset],
+    primary: &GithubAsset,
+    kind: ReleaseAssetKind,
+) -> Option<&'a GithubAsset> {
+    if kind != ReleaseAssetKind::LlamaCpp {
+        return None;
+    }
+    let primary_lower = primary.name.to_ascii_lowercase();
+    if !primary_lower.contains("cuda") {
+        return None;
+    }
+    let idx = primary_lower.find("-bin-")?;
+    let suffix = &primary_lower[idx..];
+    assets.iter().find(|asset| {
+        let lower = asset.name.to_ascii_lowercase();
+        lower.contains("cudart") && lower.ends_with(suffix)
+    })
+}
+
+fn download_and_verify_asset(
+    agent: &ureq::Agent,
+    asset: &GithubAsset,
+    dest_path: &Path,
+) -> Result<()> {
+    let mut dl_resp = agent
+        .get(&asset.browser_download_url)
+        .header("User-Agent", "hone-setup")
+        .call()
+        .with_context(|| format!("failed to download {}", asset.browser_download_url))?;
+    let mut archive_file = fs::File::create(dest_path)
+        .with_context(|| format!("failed to create {}", dest_path.display()))?;
+    io::copy(&mut dl_resp.body_mut().as_reader(), &mut archive_file)
+        .with_context(|| format!("failed to write downloaded archive {}", asset.name))?;
+    drop(archive_file);
+    verify_file_sha256(&asset.name, asset.digest.as_deref(), dest_path)
 }
 
 /// Selects the best matching prebuilt archive asset from a GitHub release.
@@ -317,47 +397,56 @@ pub fn install_github_release(
         .build()
         .into();
 
-    let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let mut req = agent
-        .get(&api_url)
-        .header("User-Agent", "hone-setup")
-        .header("Accept", "application/vnd.github+json");
-    if let Ok(token) = std::env::var("GITHUB_TOKEN").or_else(|_| std::env::var("GH_TOKEN")) {
-        let trimmed = token.trim();
-        if !trimmed.is_empty() {
-            req = req.header("Authorization", &format!("Bearer {trimmed}"));
+    let latest_url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let mut tried_tags = Vec::new();
+    let mut resolved: Option<(String, GithubAsset, Option<GithubAsset>)> = None;
+
+    if let Ok(latest) = fetch_github_json::<GithubRelease>(&agent, &latest_url) {
+        if !latest.draft {
+            if let Some(asset) =
+                select_release_asset(&latest.assets, asset_kind, os, arch, accelerator)
+            {
+                let companion =
+                    select_companion_runtime_asset(&latest.assets, asset, asset_kind).cloned();
+                resolved = Some((latest.tag_name.clone(), asset.clone(), companion));
+            } else {
+                tried_tags.push(latest.tag_name);
+            }
         }
     }
 
-    let mut resp = req
-        .call()
-        .with_context(|| format!("failed to query GitHub release metadata at {api_url}"))?;
-    let release: GithubRelease = resp
-        .body_mut()
-        .read_json()
-        .with_context(|| format!("failed to parse GitHub release JSON from {api_url}"))?;
+    if resolved.is_none() {
+        let list_url = format!("https://api.github.com/repos/{repo}/releases?per_page=10");
+        let releases: Vec<GithubRelease> = fetch_github_json(&agent, &list_url)?;
+        if let Some((release, asset)) =
+            select_release_and_asset(&releases, asset_kind, os, arch, accelerator)
+        {
+            let companion =
+                select_companion_runtime_asset(&release.assets, asset, asset_kind).cloned();
+            resolved = Some((release.tag_name.clone(), asset.clone(), companion));
+        } else {
+            for r in &releases {
+                if !r.draft && !tried_tags.contains(&r.tag_name) {
+                    tried_tags.push(r.tag_name.clone());
+                }
+            }
+        }
+    }
 
-    let asset = select_release_asset(&release.assets, asset_kind, os, arch, accelerator)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "no prebuilt {repo} release asset found for {os}/{arch} ({accelerator:?}) in {}",
-                release.tag_name
-            )
-        })?;
+    let (tag_name, asset, companion_asset) = resolved.ok_or_else(|| {
+        let tags_desc = if tried_tags.is_empty() {
+            "none".to_string()
+        } else {
+            tried_tags.join(", ")
+        };
+        anyhow::anyhow!(
+            "no prebuilt {repo} release asset found for {os}/{arch} ({accelerator:?}) in releases [{tags_desc}]"
+        )
+    })?;
 
     let tmp = tempdir().context("failed to create temporary directory for release download")?;
     let archive_path = tmp.path().join(&asset.name);
-    let mut dl_resp = agent
-        .get(&asset.browser_download_url)
-        .header("User-Agent", "hone-setup")
-        .call()
-        .with_context(|| format!("failed to download {}", asset.browser_download_url))?;
-    let mut archive_file = fs::File::create(&archive_path)
-        .with_context(|| format!("failed to create {}", archive_path.display()))?;
-    io::copy(&mut dl_resp.body_mut().as_reader(), &mut archive_file)
-        .with_context(|| format!("failed to write downloaded archive {}", asset.name))?;
-    drop(archive_file);
-    verify_file_sha256(&asset.name, asset.digest.as_deref(), &archive_path)?;
+    download_and_verify_asset(&agent, &asset, &archive_path)?;
 
     let extract_dir = tmp.path().join("extracted");
     fs::create_dir_all(&extract_dir)
@@ -366,9 +455,8 @@ pub fn install_github_release(
 
     let found_bin = find_binary_recursive(&extract_dir, binary_name).ok_or_else(|| {
         anyhow::anyhow!(
-            "archive '{}' from {repo} ({}) did not contain binary '{binary_name}'",
+            "archive '{}' from {repo} ({tag_name}) did not contain binary '{binary_name}'",
             asset.name,
-            release.tag_name
         )
     })?;
 
@@ -380,6 +468,17 @@ pub fn install_github_release(
     // Copy sibling shared libraries (e.g. libllama.so*, libggml*.so*, *.dylib, *.dll, *.metal).
     if let Some(bin_dir) = found_bin.parent() {
         copy_sibling_runtime_libs(bin_dir, dest_dir)?;
+    }
+
+    // Download and unpack companion CUDA runtime libraries (e.g. libcudart.so*, libcublas*.so*).
+    if let Some(companion) = companion_asset {
+        let companion_archive = tmp.path().join(&companion.name);
+        download_and_verify_asset(&agent, &companion, &companion_archive)?;
+        let companion_dir = tmp.path().join("extracted_companion");
+        fs::create_dir_all(&companion_dir)
+            .with_context(|| format!("failed to create {}", companion_dir.display()))?;
+        extract_archive(&companion_archive, &companion_dir)?;
+        copy_runtime_libs_recursive(&companion_dir, dest_dir)?;
     }
 
     Ok(dest_bin)
@@ -484,6 +583,18 @@ fn is_runtime_lib(file_name: &str) -> bool {
         || lower.ends_with(".metallib")
 }
 
+fn copy_runtime_lib_file(src: &Path, dest: &Path) -> Result<()> {
+    let _ = fs::remove_file(dest);
+    fs::copy(src, dest).with_context(|| {
+        format!(
+            "failed to copy runtime library {} to {}",
+            src.display(),
+            dest.display()
+        )
+    })?;
+    Ok(())
+}
+
 fn copy_sibling_runtime_libs(src_dir: &Path, dest_dir: &Path) -> Result<()> {
     for entry in fs::read_dir(src_dir)
         .with_context(|| format!("failed to read extracted dir {}", src_dir.display()))?
@@ -499,14 +610,34 @@ fn copy_sibling_runtime_libs(src_dir: &Path, dest_dir: &Path) -> Result<()> {
         if !is_runtime_lib(name) {
             continue;
         }
-        let dest = dest_dir.join(name);
-        fs::copy(&path, &dest).with_context(|| {
-            format!(
-                "failed to copy runtime library {} to {}",
-                path.display(),
-                dest.display()
-            )
-        })?;
+        copy_runtime_lib_file(&path, &dest_dir.join(name))?;
+    }
+    Ok(())
+}
+
+fn copy_runtime_libs_recursive(src_dir: &Path, dest_dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(src_dir)
+        .with_context(|| format!("failed to read extracted dir {}", src_dir.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("failed to stat {}", path.display()))?;
+        if file_type.is_dir() {
+            copy_runtime_libs_recursive(&path, dest_dir)?;
+            continue;
+        }
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_runtime_lib(name) {
+            continue;
+        }
+        copy_runtime_lib_file(&path, &dest_dir.join(name))?;
     }
     Ok(())
 }
@@ -706,5 +837,82 @@ mod tests {
             &mut &data[..]
         )
         .is_err());
+    }
+
+    #[test]
+    fn select_release_and_asset_skips_draft_and_non_binary_latest() {
+        let releases = vec![
+            GithubRelease {
+                tag_name: "v1.2.0".to_string(),
+                draft: false,
+                assets: vec![asset("nightly-tag.txt")],
+            },
+            GithubRelease {
+                tag_name: "b13734".to_string(),
+                draft: true,
+                assets: vec![asset("llama-b13734-bin-ubuntu-cuda-12.8-x64.tar.gz")],
+            },
+            GithubRelease {
+                tag_name: "b13733".to_string(),
+                draft: false,
+                assets: vec![
+                    asset("llama-b13733-bin-ubuntu-cuda-12.8-x64.tar.gz"),
+                    asset("llama-b13733-bin-ubuntu-x64.tar.gz"),
+                ],
+            },
+        ];
+
+        let (picked_release, picked_asset) = select_release_and_asset(
+            &releases,
+            ReleaseAssetKind::LlamaCpp,
+            "linux",
+            "x86_64",
+            AcceleratorKind::Cuda,
+        )
+        .unwrap();
+        assert_eq!(picked_release.tag_name, "b13733");
+        assert_eq!(
+            picked_asset.name,
+            "llama-b13733-bin-ubuntu-cuda-12.8-x64.tar.gz"
+        );
+    }
+
+    #[test]
+    fn select_companion_runtime_asset_matches_linux_and_windows_cudart() {
+        let assets = vec![
+            asset("llama-b13733-bin-ubuntu-cuda-12.8-x64.tar.gz"),
+            asset("cudart-llama-b13733-bin-ubuntu-cuda-12.8-x64.tar.gz"),
+            asset("llama-b13733-bin-ubuntu-cuda-13.5-x64.tar.gz"),
+            asset("cudart-llama-b13733-bin-ubuntu-cuda-13.5-x64.tar.gz"),
+            asset("llama-b13733-bin-ubuntu-x64.tar.gz"),
+            asset("llama-b13733-bin-win-cuda-12.4-x64.zip"),
+            asset("cudart-llama-bin-win-cuda-12.4-x64.zip"),
+        ];
+
+        assert_eq!(
+            select_companion_runtime_asset(&assets, &assets[0], ReleaseAssetKind::LlamaCpp)
+                .unwrap()
+                .name,
+            "cudart-llama-b13733-bin-ubuntu-cuda-12.8-x64.tar.gz"
+        );
+        assert_eq!(
+            select_companion_runtime_asset(&assets, &assets[2], ReleaseAssetKind::LlamaCpp)
+                .unwrap()
+                .name,
+            "cudart-llama-b13733-bin-ubuntu-cuda-13.5-x64.tar.gz"
+        );
+        assert_eq!(
+            select_companion_runtime_asset(&assets, &assets[5], ReleaseAssetKind::LlamaCpp)
+                .unwrap()
+                .name,
+            "cudart-llama-bin-win-cuda-12.4-x64.zip"
+        );
+        assert!(
+            select_companion_runtime_asset(&assets, &assets[4], ReleaseAssetKind::LlamaCpp)
+                .is_none()
+        );
+        assert!(
+            select_companion_runtime_asset(&assets, &assets[0], ReleaseAssetKind::Basalt).is_none()
+        );
     }
 }
