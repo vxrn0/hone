@@ -501,7 +501,7 @@ impl SkillsConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HarnessConfig {
     pub enabled: bool,
@@ -511,6 +511,7 @@ pub struct HarnessConfig {
     pub promote_min_wins: usize,
     pub use_verifier_in_probe: bool,
     pub distill_to_bare_model: bool,
+    pub min_heldout_delta: f64,
 }
 
 impl Default for HarnessConfig {
@@ -523,6 +524,7 @@ impl Default for HarnessConfig {
             promote_min_wins: 2,
             use_verifier_in_probe: true,
             distill_to_bare_model: true,
+            min_heldout_delta: 1e-6,
         }
     }
 }
@@ -544,6 +546,9 @@ impl HarnessConfig {
         }
         if self.promote_min_wins == 0 {
             bail!("config.harness.promote_min_wins must be greater than 0");
+        }
+        if !(self.min_heldout_delta.is_finite() && self.min_heldout_delta >= 0.0) {
+            bail!("config.harness.min_heldout_delta must be finite and >= 0.0");
         }
         Ok(())
     }
@@ -786,6 +791,24 @@ mod tests {
         for mutate in invalid {
             let mut c = TrainingConfig::default();
             mutate(&mut c);
+            assert!(c.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn harness_config_b1_defaults_and_validation() {
+        let cfg = HarnessConfig::default();
+        assert!((cfg.min_heldout_delta - 1e-6).abs() < 1e-12);
+        assert!(cfg.validate().is_ok());
+
+        let legacy: HarnessConfig = serde_yaml::from_str("enabled: true\n").unwrap();
+        assert!((legacy.min_heldout_delta - 1e-6).abs() < 1e-12);
+
+        for bad in [-1e-6, f64::NAN, f64::INFINITY] {
+            let c = HarnessConfig {
+                min_heldout_delta: bad,
+                ..Default::default()
+            };
             assert!(c.validate().is_err());
         }
     }

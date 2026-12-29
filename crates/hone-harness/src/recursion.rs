@@ -386,9 +386,9 @@ pub fn evolve_defaults(
     for (_, (wins, edit)) in counts {
         if wins >= promote_min_wins.max(1) {
             let candidate = next.apply_edit(edit);
-            if candidate != next {
+            if !candidate.content_eq(&next) {
                 next = candidate;
-                next.promoted_lessons.push(format!(
+                next.push_lesson_dedup(format!(
                     "g{generation} ({wins} wins): {:?} -> {}",
                     edit.kind,
                     edit.value.trim()
@@ -411,7 +411,8 @@ pub fn evolve_defaults(
 }
 
 /// Promotes recurring winning edits only after passing a held-out check on `heldout_train_tasks`
-/// with zero regressions (never touching `eval_tasks`).
+/// with zero regressions and strict improvement exceeding `cfg.harness.min_heldout_delta`
+/// (never touching `eval_tasks`).
 #[allow(clippy::too_many_arguments)]
 pub fn evolve_defaults_gated(
     base_state: &HarnessState,
@@ -452,7 +453,7 @@ pub fn evolve_defaults_gated(
             continue;
         }
         let candidate = next.apply_edit(edit);
-        if candidate == next {
+        if candidate.content_eq(&next) {
             continue;
         }
 
@@ -484,9 +485,9 @@ pub fn evolve_defaults_gated(
         }
 
         let mean_delta = delta_sum / (check_tasks.len() as f64);
-        if regressed == 0 && mean_delta >= -1e-6 {
+        if regressed == 0 && delta_sum > cfg.harness.min_heldout_delta {
             next = candidate;
-            next.promoted_lessons.push(format!(
+            next.push_lesson_dedup(format!(
                 "g{generation} ({wins} wins, heldout={mean_delta:+.3}): {:?} -> {}",
                 edit.kind,
                 edit.value.trim()
