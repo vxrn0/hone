@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -9,7 +10,9 @@ use chrono::Utc;
 use serde::Serialize;
 use tempfile::NamedTempFile;
 
-use crate::config::{HoneConfig, QuantizationKind, TrainerAlgorithm, TrainerBackend};
+use crate::config::{
+    HoneConfig, QuantizationKind, TrainerAlgorithm, TrainerBackend, TrainingConfig,
+};
 use crate::curation::{
     curate_batch_v2, needs_dynamic_resample, write_batch_v2_atomic, CurationResult, ReplayBuffer,
     DEFAULT_REPLAY_MAX_ENTRIES,
@@ -440,7 +443,60 @@ fn map_quantization(quantization: QuantizationKind) -> hone_trainer::Quantizatio
     }
 }
 
+/// Counts accepted generations with an adapter in the active state's ancestry.
+pub fn accepted_adapter_lineage_depth(
+    entries: &[LedgerEntry],
+    active: Option<&ActiveState>,
+) -> usize {
+    let Some(active) = active else {
+        return 0;
+    };
+    let accepted_by_gen: HashMap<u64, &LedgerEntry> = entries
+        .iter()
+        .filter(|e| e.status == GenerationStatus::Accepted)
+        .map(|e| (e.generation, e))
+        .collect();
+
+    if !accepted_by_gen.contains_key(&active.generation) {
+        return usize::from(active.adapter_path.is_some());
+    }
+
+    let mut depth = 0usize;
+    let mut visited = HashSet::new();
+    let mut cursor = Some(active.generation);
+    while let Some(gen_id) = cursor {
+        if !visited.insert(gen_id) {
+            break;
+        }
+        let Some(entry) = accepted_by_gen.get(&gen_id) else {
+            break;
+        };
+        if entry.adapter_path.is_some() {
+            depth += 1;
+        }
+        cursor = entry.parent_generation;
+    }
+    depth
+}
+
+/// Computes `(effective_lr, effective_epochs)` applying decay and `resumed_epochs` when resuming.
+pub fn effective_training_schedule(
+    cfg: &TrainingConfig,
+    resuming: bool,
+    lineage_depth: usize,
+) -> (f64, usize) {
+    if !resuming {
+        return (cfg.learning_rate, cfg.epochs);
+    }
+    let exp = lineage_depth.min(i32::MAX as usize) as i32;
+    let decayed = cfg.learning_rate * cfg.lr_decay_per_accepted.powi(exp);
+    let effective_lr = decayed.max(cfg.min_learning_rate);
+    let effective_epochs = cfg.resumed_epochs.unwrap_or(cfg.epochs);
+    (effective_lr, effective_epochs)
+}
+
 /// Builds a concrete `hone_trainer::TrainJob` from hone configuration, hardware profile, and paths.
+#[allow(clippy::too_many_arguments)]
 pub fn build_train_job(
     cfg: &HoneConfig,
     hw: &HardwareProfile,
@@ -449,6 +505,7 @@ pub fn build_train_job(
     output_adapter_dir: &Path,
     metrics_path: &Path,
     resume_adapter_dir: Option<PathBuf>,
+    lineage_depth: usize,
 ) -> hone_trainer::TrainJob {
     let export_gguf_path = matches!(
         lora_cap,
@@ -462,6 +519,8 @@ pub fn build_train_job(
     };
     let (python_bin, tool_bin) =
         RuntimeManager::new(&cfg.work_dir).resolve_trainer_bins(resolved_backend);
+    let (effective_lr, effective_epochs) =
+        effective_training_schedule(&cfg.training, resume_adapter_dir.is_some(), lineage_depth);
 
     hone_trainer::TrainJob {
         backend: map_trainer_backend(resolved_backend),
@@ -478,12 +537,13 @@ pub fn build_train_job(
         lora_alpha: cfg.training.lora.alpha,
         lora_dropout: cfg.training.lora.dropout,
         target_modules: cfg.training.lora.target_modules.clone(),
-        learning_rate: cfg.training.learning_rate,
-        epochs: cfg.training.epochs,
+        learning_rate: effective_lr,
+        epochs: effective_epochs,
         batch_size: cfg.training.batch_size,
         grad_accum_steps: cfg.training.grad_accum_steps,
         max_seq_len: cfg.training.max_seq_len,
         kl_beta: cfg.training.kl_beta,
+        weight_decay: cfg.training.weight_decay,
         stream_layers: cfg.training.stream_layers,
         python_bin,
         tool_bin,
@@ -941,6 +1001,8 @@ impl<'a> Orchestrator<'a> {
             );
         }
 
+        let ledger_entries = self.ledger.read_entries()?;
+        let lineage_depth = accepted_adapter_lineage_depth(&ledger_entries, prev_active.as_ref());
         let mut job = build_train_job(
             self.cfg,
             self.hw,
@@ -949,19 +1011,24 @@ impl<'a> Orchestrator<'a> {
             &adapter_dir,
             &metrics_path,
             prev_adapter.clone(),
+            lineage_depth,
         );
         if let Some(config_path) = &self.config_path {
             inject_default_score_cmd(&mut job, config_path);
         }
 
         self.engine.prepare_for_training()?;
-        let stage1_metrics = match hone_trainer::run_training_job(&job) {
+        let mut stage1_metrics = match hone_trainer::run_training_job(&job) {
             Ok(metrics) => metrics,
             Err(err) => {
                 let _ = self.engine.resume_after_training(prev_adapter.as_deref());
                 return Err(err);
             }
         };
+        stage1_metrics.effective_lr = Some(job.learning_rate);
+        stage1_metrics.effective_epochs = Some(job.epochs);
+        stage1_metrics.lineage_depth = Some(lineage_depth);
+        hone_trainer::write_metrics(&stage1_metrics, &metrics_path)?;
 
         let train_metrics = if !stage2_rlhf_pairs.is_empty() {
             let rlhf_batch = crate::types::TrainBatchV2 {
@@ -982,6 +1049,7 @@ impl<'a> Orchestrator<'a> {
                 &rlhf_adapter_dir,
                 &rlhf_metrics_path,
                 Some(stage1_metrics.adapter_path.clone()),
+                lineage_depth,
             );
             rlhf_job.algorithm = map_train_algorithm(self.cfg.rlhf.mix_algorithm);
             if let Some(config_path) = &self.config_path {
@@ -990,6 +1058,10 @@ impl<'a> Orchestrator<'a> {
 
             match hone_trainer::run_training_job(&rlhf_job) {
                 Ok(mut s2) => {
+                    s2.effective_lr = Some(rlhf_job.learning_rate);
+                    s2.effective_epochs = Some(rlhf_job.epochs);
+                    s2.lineage_depth = Some(lineage_depth);
+                    hone_trainer::write_metrics(&s2, &rlhf_metrics_path)?;
                     s2.steps += stage1_metrics.steps;
                     s2.samples_used += stage1_metrics.samples_used;
                     s2.duration_secs += stage1_metrics.duration_secs;
@@ -1348,6 +1420,7 @@ mod tests {
                 adapter_dir,
                 metrics,
                 None,
+                0,
             );
             assert_eq!(job.checkpoint_path, None);
         }
@@ -1363,6 +1436,7 @@ mod tests {
             adapter_dir,
             metrics,
             None,
+            0,
         );
         assert_eq!(
             job.checkpoint_path,
@@ -1505,6 +1579,7 @@ mod tests {
             Path::new("adapter"),
             Path::new("metrics.json"),
             None,
+            0,
         );
         assert_eq!(soup_job.python_bin, None);
         assert_eq!(soup_job.tool_bin, Some(soup_bin));
@@ -1518,6 +1593,7 @@ mod tests {
             Path::new("adapter"),
             Path::new("metrics.json"),
             None,
+            0,
         );
         assert_eq!(lorasmith_job.python_bin, None);
         assert_eq!(lorasmith_job.tool_bin, Some(lorasmith_bin));
@@ -1535,6 +1611,7 @@ mod tests {
             Path::new("adapter"),
             Path::new("metrics.json"),
             None,
+            0,
         );
 
         let spaced = Path::new("/tmp/my proj/hone.yaml");
@@ -1633,5 +1710,114 @@ mod tests {
         assert_eq!(s_ok.rlhf_mixed, 1);
         let after_ok = PreferenceStore::load(&resolved_path).unwrap();
         assert_eq!(after_ok[0].consumed_generation, Some(s_ok.generation));
+    }
+
+    #[test]
+    fn effective_training_schedule_decays_and_clamps_only_when_resuming() {
+        let cfg = crate::config::TrainingConfig {
+            learning_rate: 1e-4,
+            epochs: 2,
+            lr_decay_per_accepted: 0.5,
+            min_learning_rate: 2e-5,
+            resumed_epochs: Some(1),
+            ..Default::default()
+        };
+
+        // Not resuming: ignores decay and resumed_epochs.
+        assert_eq!(effective_training_schedule(&cfg, false, 3), (1e-4, 2));
+
+        // Resuming at depth 1: 1e-4 * 0.5 = 5e-5, epochs = 1.
+        let (lr1, ep1) = effective_training_schedule(&cfg, true, 1);
+        assert!((lr1 - 5e-5).abs() < 1e-12);
+        assert_eq!(ep1, 1);
+
+        // Resuming at depth 2: 1e-4 * 0.25 = 2.5e-5.
+        let (lr2, ep2) = effective_training_schedule(&cfg, true, 2);
+        assert!((lr2 - 2.5e-5).abs() < 1e-12);
+        assert_eq!(ep2, 1);
+
+        // Resuming at depth 3: 1.25e-5 clamped to min_learning_rate (2e-5).
+        let (lr3, _) = effective_training_schedule(&cfg, true, 3);
+        assert!((lr3 - 2e-5).abs() < 1e-12);
+
+        // resumed_epochs: None falls back to epochs.
+        let cfg_none = crate::config::TrainingConfig {
+            resumed_epochs: None,
+            ..cfg
+        };
+        assert_eq!(effective_training_schedule(&cfg_none, true, 1).1, 2);
+    }
+
+    #[test]
+    fn accepted_adapter_lineage_depth_counts_only_accepted_ancestors_with_adapters() {
+        let mk = |generation: u64,
+                  parent: Option<u64>,
+                  status: GenerationStatus,
+                  adapter: Option<&str>| LedgerEntry {
+            generation,
+            parent_generation: parent,
+            status,
+            adapter_path: adapter.map(PathBuf::from),
+            harness_state_path: None,
+            skills_snapshot_path: None,
+            config_hash: "h".into(),
+            metrics: AggregatedMetrics::default(),
+            notes: String::new(),
+            timestamp: Utc::now(),
+        };
+        let active_at = |generation: u64, adapter: Option<&str>| ActiveState {
+            generation,
+            adapter_path: adapter.map(PathBuf::from),
+            harness_state_path: None,
+            skills_snapshot_path: None,
+            updated_at: Utc::now(),
+        };
+
+        let entries = vec![
+            mk(0, None, GenerationStatus::Accepted, None),
+            mk(1, Some(0), GenerationStatus::Accepted, Some("g1")),
+            mk(2, Some(1), GenerationStatus::Failed, Some("g2")),
+            mk(3, Some(1), GenerationStatus::Accepted, Some("g3")),
+        ];
+
+        assert_eq!(accepted_adapter_lineage_depth(&entries, None), 0);
+        assert_eq!(
+            accepted_adapter_lineage_depth(&entries, Some(&active_at(0, None))),
+            0
+        );
+        assert_eq!(
+            accepted_adapter_lineage_depth(&entries, Some(&active_at(1, Some("g1")))),
+            1
+        );
+        assert_eq!(
+            accepted_adapter_lineage_depth(&entries, Some(&active_at(3, Some("g3")))),
+            2
+        );
+
+        // Step run persists effective schedule telemetry to train_metrics.json.
+        let dir = TempDir::new().unwrap();
+        let cfg = test_config(dir.path());
+        let hw = test_hw();
+        write_tasks_jsonl(&cfg.data.train_tasks, &[make_task("t0"), make_task("t1")]);
+        write_tasks_jsonl(&cfg.data.eval_tasks, &[make_task("t0"), make_task("t1")]);
+        let engine = MockInferenceEngine::with_regress(None, false);
+        let verifier = StubJsonVerifier;
+        let orch = Orchestrator::new(&cfg, &hw, &engine, &verifier).unwrap();
+        let summary = orch.run_step(None).unwrap();
+        assert_eq!(summary.train_metrics.lineage_depth, Some(0));
+        assert_eq!(
+            summary.train_metrics.effective_lr,
+            Some(cfg.training.learning_rate)
+        );
+        assert_eq!(
+            summary.train_metrics.effective_epochs,
+            Some(cfg.training.epochs)
+        );
+        let persisted =
+            hone_trainer::read_metrics(&cfg.work_dir.join("generations/gen_1/train_metrics.json"))
+                .unwrap();
+        assert_eq!(persisted.lineage_depth, Some(0));
+        assert_eq!(persisted.effective_lr, Some(cfg.training.learning_rate));
+        assert_eq!(persisted.effective_epochs, Some(cfg.training.epochs));
     }
 }

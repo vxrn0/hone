@@ -662,6 +662,13 @@ fn print_step_summary(summary: &StepSummary, json_out: bool) -> Result<()> {
         if !summary.accepted && !summary.decision.reasons.is_empty() {
             println!("  rejected: {}", summary.decision.reasons.join("; "));
         }
+        if let (Some(lr), Some(epochs), Some(depth)) = (
+            summary.train_metrics.effective_lr,
+            summary.train_metrics.effective_epochs,
+            summary.train_metrics.lineage_depth,
+        ) {
+            println!("  train:    lr={lr:.2e}, epochs={epochs}, lineage_depth={depth}");
+        }
         if let Some(ps) = &summary.propose_stats {
             println!(
                 "  proposed: accepted={}/{} (invalid={}, dup={}, gaming={}, off_frontier={})",

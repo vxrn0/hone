@@ -81,6 +81,10 @@ pub struct TrainingConfig {
     pub grad_accum_steps: usize,
     pub max_seq_len: usize,
     pub kl_beta: f64,
+    pub lr_decay_per_accepted: f64,
+    pub min_learning_rate: f64,
+    pub resumed_epochs: Option<usize>,
+    pub weight_decay: f64,
     pub stream_layers: bool,
     pub external_cmd: Option<String>,
     pub lora: LoraConfig,
@@ -98,6 +102,10 @@ impl Default for TrainingConfig {
             grad_accum_steps: 4,
             max_seq_len: 4096,
             kl_beta: 0.04,
+            lr_decay_per_accepted: 0.75,
+            min_learning_rate: 1e-5,
+            resumed_epochs: Some(1),
+            weight_decay: 0.01,
             stream_layers: false,
             external_cmd: None,
             lora: LoraConfig::default(),
@@ -124,6 +132,21 @@ impl TrainingConfig {
         }
         if !(self.kl_beta.is_finite() && self.kl_beta >= 0.0) {
             bail!("config.training.kl_beta must be finite and >= 0.0");
+        }
+        if !(self.lr_decay_per_accepted.is_finite()
+            && self.lr_decay_per_accepted > 0.0
+            && self.lr_decay_per_accepted <= 1.0)
+        {
+            bail!("config.training.lr_decay_per_accepted must be finite and in (0.0, 1.0]");
+        }
+        if !(self.min_learning_rate.is_finite() && self.min_learning_rate > 0.0) {
+            bail!("config.training.min_learning_rate must be finite and > 0.0");
+        }
+        if matches!(self.resumed_epochs, Some(0)) {
+            bail!("config.training.resumed_epochs must be greater than 0 when set");
+        }
+        if !(self.weight_decay.is_finite() && self.weight_decay >= 0.0) {
+            bail!("config.training.weight_decay must be finite and >= 0.0");
         }
         if self.lora.rank == 0 {
             bail!("config.training.lora.rank must be greater than 0");
@@ -681,6 +704,42 @@ mod tests {
             let mut cfg = VerifiersConfig::default();
             mutate(&mut cfg);
             assert!(cfg.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn training_config_a1_defaults_compat_and_validation() {
+        let cfg = TrainingConfig::default();
+        assert!((cfg.lr_decay_per_accepted - 0.75).abs() < 1e-12);
+        assert!((cfg.min_learning_rate - 1e-5).abs() < 1e-12);
+        assert_eq!(cfg.resumed_epochs, Some(1));
+        assert!((cfg.weight_decay - 0.01).abs() < 1e-12);
+        assert!(cfg.validate().is_ok());
+
+        // Legacy YAML omitting new fields must deserialize with defaults.
+        let legacy: TrainingConfig = serde_yaml::from_str("learning_rate: 1e-4\nepochs: 2\n")
+            .expect("legacy TrainingConfig YAML must deserialize");
+        assert!((legacy.lr_decay_per_accepted - 0.75).abs() < 1e-12);
+        assert!((legacy.min_learning_rate - 1e-5).abs() < 1e-12);
+        assert_eq!(legacy.resumed_epochs, Some(1));
+        assert!((legacy.weight_decay - 0.01).abs() < 1e-12);
+
+        let invalid: Vec<fn(&mut TrainingConfig)> = vec![
+            |t| t.lr_decay_per_accepted = 0.0,
+            |t| t.lr_decay_per_accepted = -0.5,
+            |t| t.lr_decay_per_accepted = 1.1,
+            |t| t.lr_decay_per_accepted = f64::NAN,
+            |t| t.min_learning_rate = 0.0,
+            |t| t.min_learning_rate = -1e-5,
+            |t| t.min_learning_rate = f64::INFINITY,
+            |t| t.resumed_epochs = Some(0),
+            |t| t.weight_decay = -0.01,
+            |t| t.weight_decay = f64::NAN,
+        ];
+        for mutate in invalid {
+            let mut c = TrainingConfig::default();
+            mutate(&mut c);
+            assert!(c.validate().is_err());
         }
     }
 }
