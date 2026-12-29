@@ -212,17 +212,22 @@ fn serialize_sft_record(item: &BatchItem, format: SftFormat) -> Result<String> {
     }
 }
 
-/// Export strict `hard_pass`-only samples as RFT/SFT JSONL.
+/// Export strict `hard_pass`-only samples as RFT/SFT JSONL ordered stably by descending weight.
 pub fn export_rft_jsonl(
     batch: &TrainBatch,
     out_path: &Path,
     format: SftFormat,
 ) -> Result<ExportSummary> {
-    let mut lines = Vec::new();
-    for item in &batch.items {
-        if item.hard_pass && !item.response.trim().is_empty() {
-            lines.push(serialize_sft_record(item, format)?);
-        }
+    let mut passing: Vec<&BatchItem> = batch
+        .items
+        .iter()
+        .filter(|item| item.hard_pass && !item.response.trim().is_empty())
+        .collect();
+    passing.sort_by(|a, b| b.weight.total_cmp(&a.weight));
+
+    let mut lines = Vec::with_capacity(passing.len());
+    for item in passing {
+        lines.push(serialize_sft_record(item, format)?);
     }
     if lines.is_empty() {
         bail!("no hard_pass samples available for RFT/SFT export");
@@ -460,6 +465,7 @@ mod tests {
             token_ids: None,
             token_logprobs: None,
             group_id: Some(format!("grp_{task_id}")),
+            weight: 1.0,
         }
     }
 
@@ -660,5 +666,41 @@ mod tests {
         assert_eq!(msgs[3]["name"], "get_weather");
         assert_eq!(msgs[4]["role"], "assistant");
         assert_eq!(msgs[4]["content"], "It is 22C in Tokyo.");
+    }
+
+    #[test]
+    fn rft_export_orders_by_weight_descending_stably() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = sample_item("easy_1", "resp_easy_1", 1.0, true);
+        a.weight = 1.0;
+        let mut b = sample_item("hard_1", "resp_hard_1", 0.9, true);
+        b.weight = 2.0;
+        let mut c = sample_item("easy_2", "resp_easy_2", 1.0, true);
+        c.weight = 1.0;
+        let mut d = sample_item("hard_2", "resp_hard_2", 0.8, true);
+        d.weight = 2.0;
+
+        let batch = TrainBatch {
+            version: 2,
+            items: vec![a, b, c, d],
+            preferences: Vec::new(),
+        };
+        let out = dir.path().join("rft_weighted.jsonl");
+        export_rft_jsonl(&batch, &out, SftFormat::ChatMl).unwrap();
+        let responses: Vec<String> = std::fs::read_to_string(&out)
+            .unwrap()
+            .lines()
+            .map(|l| {
+                let v: Value = serde_json::from_str(l).unwrap();
+                v["messages"].as_array().unwrap().last().unwrap()["content"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            responses,
+            vec!["resp_hard_1", "resp_hard_2", "resp_easy_1", "resp_easy_2"]
+        );
     }
 }

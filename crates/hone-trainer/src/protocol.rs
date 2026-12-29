@@ -95,6 +95,12 @@ pub struct BatchItem {
     pub token_logprobs: Option<Vec<f64>>,
     #[serde(default)]
     pub group_id: Option<String>,
+    #[serde(default = "default_item_weight")]
+    pub weight: f64,
+}
+
+fn default_item_weight() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

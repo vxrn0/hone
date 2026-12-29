@@ -271,6 +271,12 @@ pub struct TrainBatchItem {
     pub token_logprobs: Option<Vec<f64>>,
     #[serde(default)]
     pub group_id: Option<String>,
+    #[serde(default = "default_item_weight")]
+    pub weight: f64,
+}
+
+fn default_item_weight() -> f64 {
+    1.0
 }
 
 fn default_batch_version() -> u32 {
@@ -484,6 +490,7 @@ mod tests {
                 token_ids: Some(vec![1, 2]),
                 token_logprobs: Some(vec![-0.1, -0.3]),
                 group_id: Some("g1".into()),
+                weight: 1.0,
             }],
             preferences: vec![PreferencePair {
                 task_id: "t1".into(),

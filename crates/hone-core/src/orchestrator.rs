@@ -239,6 +239,7 @@ pub fn run_rollout_with_reflection(
     let mut prev_report = best_report.clone();
     let mut best_from_reflection = false;
     let mut best_reflection_prefix_len = 0usize;
+    let mut best_reflection_round = 0usize;
 
     for round in 1..=cfg.inference.reflection_rounds {
         reflected_messages.push(ChatMessage::new("assistant", prev_rollout.raw_output));
@@ -280,6 +281,7 @@ pub fn run_rollout_with_reflection(
             best_report = candidate_report.clone();
             best_from_reflection = true;
             best_reflection_prefix_len = prefix_len;
+            best_reflection_round = round;
         }
         if best_report.hard_pass {
             break;
@@ -292,6 +294,12 @@ pub fn run_rollout_with_reflection(
         // Distill System 2 -> System 1: drop critique/draft history while preserving tool turns.
         best_rollout.task_id = task.id.clone();
         best_rollout.prompt = task.prompt.clone();
+        let target_turns = best_rollout.turns.max(1 + best_reflection_round);
+        best_rollout.turns = task
+            .constraints
+            .max_turns
+            .filter(|&m| m > 1)
+            .map_or(target_turns, |m| target_turns.min(m));
         best_rollout.transcript = rebuild_clean_tool_transcript(
             task,
             best_reflection_prefix_len,
@@ -805,6 +813,8 @@ impl<'a> Orchestrator<'a> {
         let curation_opts = CurationOptions {
             min_unique_train_tasks: self.cfg.data.min_unique_train_tasks,
             min_batch_items: self.cfg.data.min_batch_items,
+            max_rft_samples_per_task: self.cfg.training.max_rft_samples_per_task,
+            hard_task_weight_multiplier: self.cfg.training.hard_task_weight_multiplier,
         };
         let mut skill_usage_log: Vec<(Vec<String>, bool)> = Vec::new();
         let (mut groups, initial_usage) = self.collect_wave(&selected_tasks, skill_lib.as_ref())?;

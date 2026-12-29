@@ -138,6 +138,7 @@ mod tests {
             token_ids: None,
             token_logprobs: None,
             group_id: None,
+            weight: 1.0,
         }
     }
 

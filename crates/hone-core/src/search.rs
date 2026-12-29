@@ -268,6 +268,7 @@ fn run_best_of_n(
         let mut prev_rollout = best_rollout.clone();
         let mut prev_report = best_report.clone();
         let mut best_prefix_len: Option<usize> = None;
+        let mut best_reflection_round = 0usize;
 
         for round in 1..=cfg.inference.reflection_rounds {
             let feedback = format_verifier_feedback(&prev_report);
@@ -292,6 +293,7 @@ fn run_best_of_n(
                 best_rollout = cand_rollout.clone();
                 best_report = cand_report.clone();
                 best_prefix_len = Some(prefix_len);
+                best_reflection_round = round;
             }
             if best_report.hard_pass {
                 break;
@@ -303,6 +305,12 @@ fn run_best_of_n(
         if let Some(pl) = best_prefix_len {
             best_rollout.task_id = task.id.clone();
             best_rollout.prompt = task.prompt.clone();
+            let target_turns = best_rollout.turns.max(1 + best_reflection_round);
+            best_rollout.turns = task
+                .constraints
+                .max_turns
+                .filter(|&m| m > 1)
+                .map_or(target_turns, |m| target_turns.min(m));
             best_rollout.transcript =
                 rebuild_clean_tool_transcript(task, pl, &best_rollout.transcript);
         }
@@ -331,11 +339,12 @@ fn run_reflection_tree(
     let mut best_rollout = root_rollout.clone();
     let mut best_report = root_report.clone();
     let mut best_from_tree: Option<usize> = None;
+    let mut best_depth = 0usize;
 
     let mut frontier = vec![(initial_user_messages(task), root_rollout, root_report)];
     let mut seq = 1usize;
 
-    for _depth in 0..max_depth {
+    for depth in 0..max_depth {
         let mut next_frontier = Vec::new();
         for (messages, prev_rollout, prev_report) in frontier {
             let feedback = format_verifier_feedback(&prev_report);
@@ -363,11 +372,18 @@ fn run_reflection_tree(
                     best_rollout = cand_rollout.clone();
                     best_report = cand_report.clone();
                     best_from_tree = Some(prefix_len);
+                    best_depth = depth + 1;
                 }
                 if best_report.hard_pass {
                     best_rollout.task_id = task.id.clone();
                     best_rollout.prompt = task.prompt.clone();
                     if let Some(pl) = best_from_tree {
+                        let target_turns = best_rollout.turns.max(1 + best_depth);
+                        best_rollout.turns = task
+                            .constraints
+                            .max_turns
+                            .filter(|&m| m > 1)
+                            .map_or(target_turns, |m| target_turns.min(m));
                         best_rollout.transcript =
                             rebuild_clean_tool_transcript(task, pl, &best_rollout.transcript);
                     }
@@ -384,6 +400,12 @@ fn run_reflection_tree(
     if let Some(pl) = best_from_tree {
         best_rollout.task_id = task.id.clone();
         best_rollout.prompt = task.prompt.clone();
+        let target_turns = best_rollout.turns.max(1 + best_depth);
+        best_rollout.turns = task
+            .constraints
+            .max_turns
+            .filter(|&m| m > 1)
+            .map_or(target_turns, |m| target_turns.min(m));
         best_rollout.transcript = rebuild_clean_tool_transcript(task, pl, &best_rollout.transcript);
     }
     Ok((best_rollout, best_report))
@@ -528,6 +550,12 @@ fn run_mcts(
     if let Some(pl) = best.prefix_len {
         rollout.task_id = task.id.clone();
         rollout.prompt = task.prompt.clone();
+        let target_turns = rollout.turns.max(1 + best.depth);
+        rollout.turns = task
+            .constraints
+            .max_turns
+            .filter(|&m| m > 1)
+            .map_or(target_turns, |m| target_turns.min(m));
         rollout.transcript = rebuild_clean_tool_transcript(task, pl, &rollout.transcript);
     }
     Ok((rollout, report))

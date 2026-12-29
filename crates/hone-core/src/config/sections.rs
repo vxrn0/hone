@@ -85,6 +85,8 @@ pub struct TrainingConfig {
     pub min_learning_rate: f64,
     pub resumed_epochs: Option<usize>,
     pub weight_decay: f64,
+    pub max_rft_samples_per_task: usize,
+    pub hard_task_weight_multiplier: f64,
     pub stream_layers: bool,
     pub external_cmd: Option<String>,
     pub lora: LoraConfig,
@@ -106,6 +108,8 @@ impl Default for TrainingConfig {
             min_learning_rate: 1e-5,
             resumed_epochs: Some(1),
             weight_decay: 0.01,
+            max_rft_samples_per_task: 2,
+            hard_task_weight_multiplier: 2.0,
             stream_layers: false,
             external_cmd: None,
             lora: LoraConfig::default(),
@@ -147,6 +151,14 @@ impl TrainingConfig {
         }
         if !(self.weight_decay.is_finite() && self.weight_decay >= 0.0) {
             bail!("config.training.weight_decay must be finite and >= 0.0");
+        }
+        if self.max_rft_samples_per_task == 0 {
+            bail!("config.training.max_rft_samples_per_task must be at least 1");
+        }
+        if !(self.hard_task_weight_multiplier.is_finite()
+            && self.hard_task_weight_multiplier >= 1.0)
+        {
+            bail!("config.training.hard_task_weight_multiplier must be finite and >= 1.0");
         }
         if self.lora.rank == 0 {
             bail!("config.training.lora.rank must be greater than 0");
@@ -714,6 +726,8 @@ mod tests {
         assert!((cfg.min_learning_rate - 1e-5).abs() < 1e-12);
         assert_eq!(cfg.resumed_epochs, Some(1));
         assert!((cfg.weight_decay - 0.01).abs() < 1e-12);
+        assert_eq!(cfg.max_rft_samples_per_task, 2);
+        assert!((cfg.hard_task_weight_multiplier - 2.0).abs() < 1e-12);
         assert!(cfg.validate().is_ok());
 
         // Legacy YAML omitting new fields must deserialize with defaults.
@@ -723,6 +737,8 @@ mod tests {
         assert!((legacy.min_learning_rate - 1e-5).abs() < 1e-12);
         assert_eq!(legacy.resumed_epochs, Some(1));
         assert!((legacy.weight_decay - 0.01).abs() < 1e-12);
+        assert_eq!(legacy.max_rft_samples_per_task, 2);
+        assert!((legacy.hard_task_weight_multiplier - 2.0).abs() < 1e-12);
 
         let invalid: Vec<fn(&mut TrainingConfig)> = vec![
             |t| t.lr_decay_per_accepted = 0.0,
@@ -735,6 +751,9 @@ mod tests {
             |t| t.resumed_epochs = Some(0),
             |t| t.weight_decay = -0.01,
             |t| t.weight_decay = f64::NAN,
+            |t| t.max_rft_samples_per_task = 0,
+            |t| t.hard_task_weight_multiplier = 0.5,
+            |t| t.hard_task_weight_multiplier = f64::NAN,
         ];
         for mutate in invalid {
             let mut c = TrainingConfig::default();
