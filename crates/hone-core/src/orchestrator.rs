@@ -1098,19 +1098,105 @@ impl<'a> Orchestrator<'a> {
             stage1_metrics
         };
 
+        let mut train_metrics = train_metrics;
         let candidate_reports = evaluate_suite(self.cfg, &eval_tasks, self.engine, self.verifier)?;
         write_json_atomic(&eval_path, &candidate_reports)?;
 
-        let decision =
+        let mut decision =
             RetentionGate::evaluate_reports(&self.cfg.gate, &baseline_reports, &candidate_reports);
         RetentionGate::write_report_json(&decision, &retention_path)?;
 
         let baseline_metrics = aggregate_reports(&baseline_reports);
-        let candidate_metrics = aggregate_reports(&candidate_reports);
+        let mut candidate_metrics = aggregate_reports(&candidate_reports);
+        let mut merged_accepted_alpha: Option<f64> = None;
+
+        if !decision.accepted {
+            if let (Some(alpha), Some(prev_adapter_path)) = (
+                self.cfg.training.near_miss_merge_alpha,
+                prev_adapter.as_deref(),
+            ) {
+                let drop = (-decision.hard_pass_delta).max(0.0);
+                if drop <= self.cfg.training.near_miss_max_drop + 1e-12 {
+                    let merged_dir = gen_dir.join("adapter_merged");
+                    match hone_trainer::safetensors_io::merge_lora_adapters_linear(
+                        prev_adapter_path,
+                        &train_metrics.adapter_path,
+                        &merged_dir,
+                        alpha,
+                    ) {
+                        Ok(_) => {
+                            let merged_gguf = merged_dir.join("adapter.gguf");
+                            hone_trainer::gguf::export_lora_gguf(
+                                &merged_dir,
+                                &merged_gguf,
+                                None,
+                                Some(self.cfg.training.lora.alpha),
+                                self.cfg.model.training_checkpoint_path(),
+                                Some(&self.cfg.model.name),
+                                hone_trainer::gguf::GgufDtype::F16,
+                            )?;
+                            self.engine.resume_after_training(Some(&merged_dir))?;
+                            let merged_reports =
+                                evaluate_suite(self.cfg, &eval_tasks, self.engine, self.verifier)?;
+                            let merged_decision = RetentionGate::evaluate_reports(
+                                &self.cfg.gate,
+                                &baseline_reports,
+                                &merged_reports,
+                            );
+                            if merged_decision.accepted {
+                                write_json_atomic(&eval_path, &merged_reports)?;
+                                RetentionGate::write_report_json(
+                                    &merged_decision,
+                                    &retention_path,
+                                )?;
+                                train_metrics.adapter_path = merged_dir;
+                                train_metrics.gguf_path = Some(merged_gguf);
+                                let note = format!("near-miss merged (alpha={alpha:.3})");
+                                train_metrics.notes = if train_metrics.notes.is_empty() {
+                                    note
+                                } else {
+                                    format!("{}; {note}", train_metrics.notes)
+                                };
+                                hone_trainer::write_metrics(&train_metrics, &metrics_path)?;
+                                decision = merged_decision;
+                                candidate_metrics = aggregate_reports(&merged_reports);
+                                merged_accepted_alpha = Some(alpha);
+                            } else {
+                                write_json_atomic(
+                                    &gen_dir.join("eval_reports_merged.json"),
+                                    &merged_reports,
+                                )?;
+                                RetentionGate::write_report_json(
+                                    &merged_decision,
+                                    &gen_dir.join("retention_report_merged.json"),
+                                )?;
+                                decision.reasons.push(format!(
+                                    "near-miss merge (alpha={alpha:.3}) also rejected: {}",
+                                    merged_decision.reasons.join("; ")
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            decision
+                                .reasons
+                                .push(format!("near-miss merge (alpha={alpha:.3}) failed: {err}"));
+                        }
+                    }
+                }
+            }
+        }
+
         let parent_generation = prev_active.as_ref().map(|a| a.generation);
         let config_hash = self.cfg.canonical_hash()?;
 
         if decision.accepted {
+            let notes = match merged_accepted_alpha {
+                Some(alpha) => format!(
+                    "accepted via near-miss merge alpha={alpha:.3} (delta={:+.4})",
+                    decision.overall_delta
+                ),
+                None => format!("accepted (delta={:+.4})", decision.overall_delta),
+            };
             let entry = LedgerEntry {
                 generation: gen_id,
                 parent_generation,
@@ -1120,7 +1206,7 @@ impl<'a> Orchestrator<'a> {
                 skills_snapshot_path: cand_skills_snap,
                 config_hash,
                 metrics: candidate_metrics.clone(),
-                notes: format!("accepted (delta={:+.4})", decision.overall_delta),
+                notes,
                 timestamp: Utc::now(),
             };
             self.ledger.record_generation(&entry)?;
@@ -1913,5 +1999,115 @@ mod tests {
             "expected >= 2 fresh unique tasks, got {}",
             summary.curation.fresh_unique_tasks
         );
+    }
+
+    #[test]
+    fn near_miss_merge_accepts_passing_and_rejects_failing_merged_adapter() {
+        struct NearMissEngine {
+            active: Mutex<Option<PathBuf>>,
+            accept_merged: bool,
+            normal: MockInferenceEngine,
+            regressed: MockInferenceEngine,
+        }
+
+        impl InferenceEngine for NearMissEngine {
+            fn name(&self) -> &str {
+                "near_miss"
+            }
+
+            fn lora_capability(&self) -> LoraCapability {
+                LoraCapability::RestartWithGguf
+            }
+
+            fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+
+            fn generate(
+                &self,
+                req: &crate::inference::GenerateRequest,
+            ) -> Result<GenerateResponse> {
+                let active = self
+                    .active
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let is_cand = active
+                    .as_deref()
+                    .and_then(|p| p.file_name())
+                    .is_some_and(|n| n == "adapter")
+                    && active
+                        .as_deref()
+                        .is_some_and(|p| p.to_string_lossy().contains("gen_2"));
+                let is_merged = active
+                    .as_deref()
+                    .and_then(|p| p.file_name())
+                    .is_some_and(|n| n == "adapter_merged");
+
+                if is_cand || (is_merged && !self.accept_merged) {
+                    self.regressed.generate(req)
+                } else {
+                    self.normal.generate(req)
+                }
+            }
+
+            fn resume_after_training(&self, adapter_dir: Option<&Path>) -> Result<()> {
+                *self.active.lock().unwrap_or_else(|e| e.into_inner()) =
+                    adapter_dir.map(Path::to_path_buf);
+                self.normal.resume_after_training(adapter_dir)
+            }
+        }
+
+        for accept_merged in [true, false] {
+            let dir = TempDir::new().unwrap();
+            let mut cfg = test_config(dir.path());
+            cfg.training.near_miss_merge_alpha = Some(0.5);
+            cfg.training.near_miss_max_drop = 1.0;
+            let hw = test_hw();
+            let tasks = [make_task("t0"), make_task("t1")];
+            write_tasks_jsonl(&cfg.data.train_tasks, &tasks);
+            write_tasks_jsonl(&cfg.data.eval_tasks, &tasks);
+
+            let engine = NearMissEngine {
+                active: Mutex::new(None),
+                accept_merged,
+                normal: MockInferenceEngine::with_regress(None, false),
+                regressed: MockInferenceEngine::with_regress(None, true),
+            };
+            let verifier = StubJsonVerifier;
+            let orch = Orchestrator::new(&cfg, &hw, &engine, &verifier).unwrap();
+
+            // Gen 1 accepted -> establishes prev_adapter at gen_1/adapter.
+            let s1 = orch.run_step(None).unwrap();
+            assert!(s1.accepted);
+            let prev_adapter = s1.train_metrics.adapter_path.clone();
+
+            // Gen 2 raw adapter regresses -> triggers near-miss merge into adapter_merged.
+            let s2 = orch.run_step(None).unwrap();
+            let merged_dir = cfg.work_dir.join("generations/gen_2/adapter_merged");
+            assert!(merged_dir.join("adapter_model.safetensors").is_file());
+            assert!(merged_dir.join("adapter.gguf").is_file());
+
+            let ledger = GenerationLedger::open(&cfg.work_dir).unwrap();
+            let active = ledger.read_active().unwrap().unwrap();
+            if accept_merged {
+                assert!(s2.accepted);
+                assert_eq!(s2.train_metrics.adapter_path, merged_dir);
+                assert_eq!(active.generation, 2);
+                assert_eq!(active.adapter_path, Some(merged_dir));
+            } else {
+                assert!(!s2.accepted);
+                assert_eq!(active.generation, 1);
+                assert_eq!(active.adapter_path, Some(prev_adapter.clone()));
+                assert_eq!(
+                    engine
+                        .active
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone(),
+                    Some(prev_adapter)
+                );
+            }
+        }
     }
 }

@@ -87,6 +87,8 @@ pub struct TrainingConfig {
     pub weight_decay: f64,
     pub max_rft_samples_per_task: usize,
     pub hard_task_weight_multiplier: f64,
+    pub near_miss_merge_alpha: Option<f64>,
+    pub near_miss_max_drop: f64,
     pub stream_layers: bool,
     pub external_cmd: Option<String>,
     pub lora: LoraConfig,
@@ -110,6 +112,8 @@ impl Default for TrainingConfig {
             weight_decay: 0.01,
             max_rft_samples_per_task: 2,
             hard_task_weight_multiplier: 2.0,
+            near_miss_merge_alpha: None,
+            near_miss_max_drop: 0.04,
             stream_layers: false,
             external_cmd: None,
             lora: LoraConfig::default(),
@@ -159,6 +163,14 @@ impl TrainingConfig {
             && self.hard_task_weight_multiplier >= 1.0)
         {
             bail!("config.training.hard_task_weight_multiplier must be finite and >= 1.0");
+        }
+        if let Some(alpha) = self.near_miss_merge_alpha {
+            if !(alpha.is_finite() && alpha > 0.0 && alpha < 1.0) {
+                bail!("config.training.near_miss_merge_alpha must be finite and in (0.0, 1.0)");
+            }
+        }
+        if !(self.near_miss_max_drop.is_finite() && self.near_miss_max_drop >= 0.0) {
+            bail!("config.training.near_miss_max_drop must be finite and >= 0.0");
         }
         if self.lora.rank == 0 {
             bail!("config.training.lora.rank must be greater than 0");
@@ -728,6 +740,8 @@ mod tests {
         assert!((cfg.weight_decay - 0.01).abs() < 1e-12);
         assert_eq!(cfg.max_rft_samples_per_task, 2);
         assert!((cfg.hard_task_weight_multiplier - 2.0).abs() < 1e-12);
+        assert_eq!(cfg.near_miss_merge_alpha, None);
+        assert!((cfg.near_miss_max_drop - 0.04).abs() < 1e-12);
         assert!(cfg.validate().is_ok());
 
         // Legacy YAML omitting new fields must deserialize with defaults.
@@ -739,6 +753,14 @@ mod tests {
         assert!((legacy.weight_decay - 0.01).abs() < 1e-12);
         assert_eq!(legacy.max_rft_samples_per_task, 2);
         assert!((legacy.hard_task_weight_multiplier - 2.0).abs() < 1e-12);
+        assert_eq!(legacy.near_miss_merge_alpha, None);
+        assert!((legacy.near_miss_max_drop - 0.04).abs() < 1e-12);
+
+        let valid_merge = TrainingConfig {
+            near_miss_merge_alpha: Some(0.5),
+            ..Default::default()
+        };
+        assert!(valid_merge.validate().is_ok());
 
         let invalid: Vec<fn(&mut TrainingConfig)> = vec![
             |t| t.lr_decay_per_accepted = 0.0,
@@ -754,6 +776,12 @@ mod tests {
             |t| t.max_rft_samples_per_task = 0,
             |t| t.hard_task_weight_multiplier = 0.5,
             |t| t.hard_task_weight_multiplier = f64::NAN,
+            |t| t.near_miss_merge_alpha = Some(0.0),
+            |t| t.near_miss_merge_alpha = Some(1.0),
+            |t| t.near_miss_merge_alpha = Some(-0.5),
+            |t| t.near_miss_merge_alpha = Some(f64::NAN),
+            |t| t.near_miss_max_drop = -0.01,
+            |t| t.near_miss_max_drop = f64::NAN,
         ];
         for mutate in invalid {
             let mut c = TrainingConfig::default();
