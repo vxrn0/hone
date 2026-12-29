@@ -153,6 +153,84 @@ impl ReplayBuffer {
         candidates.truncate(target);
         candidates
     }
+
+    /// Tops up `current_items` from `existing` to meet `min_unique_tasks` and `min_total_items`,
+    /// deterministically prioritizing distinct `task_id`s not yet represented in `current_items`.
+    pub fn top_up_for_diversity(
+        existing: &[TrainBatchItem],
+        current_items: &[TrainBatchItem],
+        min_unique_tasks: usize,
+        min_total_items: usize,
+        seed: u64,
+    ) -> Vec<TrainBatchItem> {
+        let mut covered_tasks: HashSet<String> =
+            current_items.iter().map(|i| i.task_id.clone()).collect();
+        let mut total = current_items.len();
+        if covered_tasks.len() >= min_unique_tasks && total >= min_total_items {
+            return Vec::new();
+        }
+        if existing.is_empty() {
+            return Vec::new();
+        }
+
+        let current_keys: HashSet<(&str, &str)> = current_items
+            .iter()
+            .map(|i| (i.task_id.as_str(), i.response.as_str()))
+            .collect();
+
+        let mut pool: Vec<TrainBatchItem> = existing
+            .iter()
+            .filter(|i| {
+                i.hard_pass
+                    && !i.response.trim().is_empty()
+                    && !current_keys.contains(&(i.task_id.as_str(), i.response.as_str()))
+            })
+            .cloned()
+            .collect();
+        if pool.is_empty() {
+            return Vec::new();
+        }
+
+        let mut rng = seed ^ 0x9e37_79b9_7f4a_7c15;
+        for i in (1..pool.len()).rev() {
+            let j = (splitmix64(&mut rng) as usize) % (i + 1);
+            pool.swap(i, j);
+        }
+
+        let mut unseen_primary = Vec::new();
+        let mut unseen_secondary = Vec::new();
+        let mut covered_extra = Vec::new();
+        let mut seen_unseen: HashSet<String> = HashSet::new();
+        for item in pool {
+            if !covered_tasks.contains(&item.task_id) {
+                if seen_unseen.insert(item.task_id.clone()) {
+                    unseen_primary.push(item);
+                } else {
+                    unseen_secondary.push(item);
+                }
+            } else {
+                covered_extra.push(item);
+            }
+        }
+
+        let mut chosen = Vec::new();
+        for item in unseen_primary {
+            if covered_tasks.len() >= min_unique_tasks && total >= min_total_items {
+                break;
+            }
+            covered_tasks.insert(item.task_id.clone());
+            chosen.push(item);
+            total += 1;
+        }
+        for item in unseen_secondary.into_iter().chain(covered_extra) {
+            if total >= min_total_items {
+                break;
+            }
+            chosen.push(item);
+            total += 1;
+        }
+        chosen
+    }
 }
 
 fn splitmix64(state: &mut u64) -> u64 {
@@ -196,6 +274,12 @@ pub fn needs_dynamic_resample(reports: &[VerificationReport], algorithm: Trainer
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CurationOptions {
+    pub min_unique_train_tasks: usize,
+    pub min_batch_items: usize,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CurationResult {
     pub batch: TrainBatchV2,
@@ -203,6 +287,8 @@ pub struct CurationResult {
     pub total_rollouts: usize,
     pub hard_pass_rollouts: usize,
     pub replay_added: usize,
+    pub fresh_unique_tasks: usize,
+    pub replay_unique_tasks: usize,
 }
 
 fn make_batch_item(
@@ -249,6 +335,25 @@ pub fn curate_batch_v2(
     replay_pool: &[TrainBatchItem],
     replay_ratio: f64,
     seed: u64,
+) -> CurationResult {
+    curate_batch_v2_with_options(
+        groups,
+        algorithm,
+        replay_pool,
+        replay_ratio,
+        seed,
+        CurationOptions::default(),
+    )
+}
+
+/// Curates rollout groups into a `TrainBatchV2` honoring diversity guard options.
+pub fn curate_batch_v2_with_options(
+    groups: &[(Task, Vec<(Rollout, VerificationReport)>)],
+    algorithm: TrainerAlgorithm,
+    replay_pool: &[TrainBatchItem],
+    replay_ratio: f64,
+    seed: u64,
+    opts: CurationOptions,
 ) -> CurationResult {
     let mut items = Vec::new();
     let mut preferences = Vec::new();
@@ -334,14 +439,42 @@ pub fn curate_batch_v2(
         }
     }
 
-    let replay_added = if algorithm == TrainerAlgorithm::Rft && replay_ratio > 0.0 {
-        let sampled = ReplayBuffer::sample_for_batch(replay_pool, &items, replay_ratio, seed);
-        let count = sampled.len();
-        items.extend(sampled);
-        count
-    } else {
-        0
-    };
+    let fresh_unique_tasks = items
+        .iter()
+        .map(|i| i.task_id.as_str())
+        .collect::<HashSet<_>>()
+        .len();
+
+    let mut replay_items: Vec<TrainBatchItem> = Vec::new();
+    if algorithm == TrainerAlgorithm::Rft {
+        if replay_ratio > 0.0 {
+            replay_items.extend(ReplayBuffer::sample_for_batch(
+                replay_pool,
+                &items,
+                replay_ratio,
+                seed,
+            ));
+        }
+        items.extend(replay_items.iter().cloned());
+        if opts.min_unique_train_tasks > 0 || opts.min_batch_items > 0 {
+            let top_up = ReplayBuffer::top_up_for_diversity(
+                replay_pool,
+                &items,
+                opts.min_unique_train_tasks,
+                opts.min_batch_items,
+                seed,
+            );
+            items.extend(top_up.iter().cloned());
+            replay_items.extend(top_up);
+        }
+    }
+
+    let replay_added = replay_items.len();
+    let replay_unique_tasks = replay_items
+        .iter()
+        .map(|i| i.task_id.as_str())
+        .collect::<HashSet<_>>()
+        .len();
 
     CurationResult {
         batch: TrainBatchV2 {
@@ -353,6 +486,8 @@ pub fn curate_batch_v2(
         total_rollouts,
         hard_pass_rollouts,
         replay_added,
+        fresh_unique_tasks,
+        replay_unique_tasks,
     }
 }
 
@@ -636,5 +771,71 @@ mod tests {
             TrainerAlgorithm::Grpo
         ));
         assert!(!needs_dynamic_resample(&mixed_var, TrainerAlgorithm::Grpo));
+    }
+
+    #[test]
+    fn top_up_for_diversity_prefers_unseen_tasks() {
+        let mk = |id: &str, resp: &str| TrainBatchItem {
+            task_id: id.into(),
+            prompt: format!("p {id}"),
+            system_prompt: None,
+            messages: vec![],
+            response: resp.into(),
+            reward: 1.0,
+            advantage: 0.0,
+            hard_pass: true,
+            mean_logprob: None,
+            token_ids: None,
+            token_logprobs: None,
+            group_id: Some(id.into()),
+        };
+
+        let current = vec![mk("t1", "a1")];
+        let replay = vec![
+            mk("t1", "a2"),
+            mk("t1", "a3"),
+            mk("t2", "b1"),
+            mk("t3", "c1"),
+            mk("t2", "b2"),
+        ];
+
+        // Need 3 unique tasks and 3 total items: must pick t2 and t3 (not t1 duplicates).
+        let topped = ReplayBuffer::top_up_for_diversity(&replay, &current, 3, 3, 7);
+        assert_eq!(topped.len(), 2);
+        let mut ids: Vec<&str> = topped.iter().map(|i| i.task_id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec!["t2", "t3"]);
+
+        // Default 0/0 thresholds preserve existing behavior verbatim.
+        let groups = vec![(
+            make_task("t1"),
+            vec![make_sample("t1", "a1", 1.0, true, None)],
+        )];
+        let res = curate_batch_v2_with_options(
+            &groups,
+            TrainerAlgorithm::Rft,
+            &replay,
+            0.0,
+            7,
+            CurationOptions::default(),
+        );
+        assert_eq!(res.replay_added, 0);
+        assert_eq!(res.fresh_unique_tasks, 1);
+        assert_eq!(res.replay_unique_tasks, 0);
+
+        let boosted = curate_batch_v2_with_options(
+            &groups,
+            TrainerAlgorithm::Rft,
+            &replay,
+            0.0,
+            7,
+            CurationOptions {
+                min_unique_train_tasks: 3,
+                min_batch_items: 4,
+            },
+        );
+        assert_eq!(boosted.fresh_unique_tasks, 1);
+        assert_eq!(boosted.replay_unique_tasks, 2);
+        assert_eq!(boosted.batch.items.len(), 4);
     }
 }

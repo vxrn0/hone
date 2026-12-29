@@ -150,6 +150,10 @@ pub struct DataConfig {
     pub replay_ratio: f64,
     #[serde(default)]
     pub propose_per_step: usize,
+    #[serde(default)]
+    pub min_unique_train_tasks: usize,
+    #[serde(default)]
+    pub min_batch_items: usize,
 }
 
 impl Default for DataConfig {
@@ -160,6 +164,8 @@ impl Default for DataConfig {
             replay_buffer_path: default_replay_path(),
             replay_ratio: default_replay_ratio(),
             propose_per_step: 0,
+            min_unique_train_tasks: 0,
+            min_batch_items: 0,
         }
     }
 }

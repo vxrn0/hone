@@ -14,8 +14,8 @@ use crate::config::{
     HoneConfig, QuantizationKind, TrainerAlgorithm, TrainerBackend, TrainingConfig,
 };
 use crate::curation::{
-    curate_batch_v2, needs_dynamic_resample, write_batch_v2_atomic, CurationResult, ReplayBuffer,
-    DEFAULT_REPLAY_MAX_ENTRIES,
+    curate_batch_v2_with_options, needs_dynamic_resample, write_batch_v2_atomic, CurationOptions,
+    CurationResult, ReplayBuffer, DEFAULT_REPLAY_MAX_ENTRIES,
 };
 use crate::curriculum::{CurriculumTracker, CURRICULUM_FILENAME};
 use crate::dataset::write_tasks_jsonl;
@@ -801,55 +801,64 @@ impl<'a> Orchestrator<'a> {
         } else {
             None
         };
-        let mut skill_usage_log: Vec<(Vec<String>, bool)> = Vec::new();
-        let groups = if let Some(harness) = self.harness {
-            let executor = DefaultToolExecutor::default();
-            run_parallel(
-                &selected_tasks,
-                self.cfg.inference.concurrency,
-                |_, task| {
-                    let mut samples = Vec::new();
-                    let mut reports = Vec::new();
-                    let mut sample_idx = 0usize;
-                    let mut group_task = task.clone();
-                    let max_attempts = self.cfg.inference.max_rollout_attempts.max(1);
-                    for _ in 0..max_attempts {
-                        for _ in 0..self.cfg.inference.samples_per_task {
-                            let outcome = harness.run_task_with_harness(
-                                task,
-                                self.cfg,
-                                sample_idx,
-                                self.engine,
-                                self.verifier,
-                                &executor,
-                            )?;
-                            if !self.cfg.harness.distill_to_bare_model {
-                                if let Some(eff) = outcome.effective_task {
-                                    group_task = eff;
-                                }
-                            }
-                            sample_idx += 1;
-                            reports.push(outcome.report.clone());
-                            samples.push((outcome.rollout, outcome.report));
-                        }
-                        if !needs_dynamic_resample(&reports, self.cfg.training.algorithm) {
-                            break;
-                        }
-                    }
-                    Ok((group_task, samples))
-                },
-            )?
-        } else {
-            let (groups, usage) = collect_train_groups_tracking_skills(
-                self.cfg,
-                &selected_tasks,
-                self.engine,
-                self.verifier,
-                skill_lib.as_ref(),
-            )?;
-            skill_usage_log = usage;
-            groups
+        let replay_pool = ReplayBuffer::load(&self.cfg.data.replay_buffer_path)?;
+        let curation_opts = CurationOptions {
+            min_unique_train_tasks: self.cfg.data.min_unique_train_tasks,
+            min_batch_items: self.cfg.data.min_batch_items,
         };
+        let mut skill_usage_log: Vec<(Vec<String>, bool)> = Vec::new();
+        let (mut groups, initial_usage) = self.collect_wave(&selected_tasks, skill_lib.as_ref())?;
+        skill_usage_log.extend(initial_usage);
+
+        if curation_opts.min_unique_train_tasks > 0 || curation_opts.min_batch_items > 0 {
+            let preview = curate_batch_v2_with_options(
+                &groups,
+                self.cfg.training.algorithm,
+                &replay_pool,
+                self.cfg.data.replay_ratio,
+                gen_id,
+                curation_opts,
+            );
+            let unique_after_replay = preview
+                .batch
+                .items
+                .iter()
+                .map(|i| i.task_id.as_str())
+                .collect::<HashSet<_>>()
+                .len();
+            let total_after_replay = preview.batch.items.len();
+            if unique_after_replay < curation_opts.min_unique_train_tasks
+                || total_after_replay < curation_opts.min_batch_items
+            {
+                let picked_ids: HashSet<&str> =
+                    selected_tasks.iter().map(|t| t.id.as_str()).collect();
+                let remaining_tasks: Vec<Task> = train_tasks
+                    .iter()
+                    .filter(|t| !picked_ids.contains(t.id.as_str()))
+                    .cloned()
+                    .collect();
+                if !remaining_tasks.is_empty() {
+                    let needed_unique = curation_opts
+                        .min_unique_train_tasks
+                        .saturating_sub(unique_after_replay);
+                    let needed_by_items = curation_opts
+                        .min_batch_items
+                        .saturating_sub(total_after_replay)
+                        .div_ceil(self.cfg.inference.samples_per_task.max(1));
+                    let extra_cap = max_train_tasks
+                        .unwrap_or(remaining_tasks.len())
+                        .min(remaining_tasks.len())
+                        .max(1);
+                    let extra_limit = needed_unique.max(needed_by_items).max(1).min(extra_cap);
+                    let extra_tasks =
+                        curriculum.select_batch(&remaining_tasks, gen_id, Some(extra_limit));
+                    let (extra_groups, extra_usage) =
+                        self.collect_wave(&extra_tasks, skill_lib.as_ref())?;
+                    groups.extend(extra_groups);
+                    skill_usage_log.extend(extra_usage);
+                }
+            }
+        }
         curriculum.record_groups(gen_id, &groups);
         curriculum.save_atomic(&curriculum_path)?;
 
@@ -946,13 +955,13 @@ impl<'a> Orchestrator<'a> {
             0
         };
 
-        let replay_pool = ReplayBuffer::load(&self.cfg.data.replay_buffer_path)?;
-        let mut curation = curate_batch_v2(
+        let mut curation = curate_batch_v2_with_options(
             &groups,
             self.cfg.training.algorithm,
             &replay_pool,
             self.cfg.data.replay_ratio,
             gen_id,
+            curation_opts,
         );
 
         let mut rlhf_consumed_ids: Vec<String> = Vec::new();
@@ -1143,6 +1152,56 @@ impl<'a> Orchestrator<'a> {
             rlhf_enqueued,
             rlhf_mixed,
         })
+    }
+
+    fn collect_wave(
+        &self,
+        tasks: &[Task],
+        skill_lib: Option<&SkillLibrary>,
+    ) -> Result<(Vec<RolloutGroup>, SkillUsageLog)> {
+        if let Some(harness) = self.harness {
+            let executor = DefaultToolExecutor::default();
+            let groups = run_parallel(tasks, self.cfg.inference.concurrency, |_, task| {
+                let mut samples = Vec::new();
+                let mut reports = Vec::new();
+                let mut sample_idx = 0usize;
+                let mut group_task = task.clone();
+                let max_attempts = self.cfg.inference.max_rollout_attempts.max(1);
+                for _ in 0..max_attempts {
+                    for _ in 0..self.cfg.inference.samples_per_task {
+                        let outcome = harness.run_task_with_harness(
+                            task,
+                            self.cfg,
+                            sample_idx,
+                            self.engine,
+                            self.verifier,
+                            &executor,
+                        )?;
+                        if !self.cfg.harness.distill_to_bare_model {
+                            if let Some(eff) = outcome.effective_task {
+                                group_task = eff;
+                            }
+                        }
+                        sample_idx += 1;
+                        reports.push(outcome.report.clone());
+                        samples.push((outcome.rollout, outcome.report));
+                    }
+                    if !needs_dynamic_resample(&reports, self.cfg.training.algorithm) {
+                        break;
+                    }
+                }
+                Ok((group_task, samples))
+            })?;
+            Ok((groups, Vec::new()))
+        } else {
+            collect_train_groups_tracking_skills(
+                self.cfg,
+                tasks,
+                self.engine,
+                self.verifier,
+                skill_lib,
+            )
+        }
     }
 
     fn generation_dir(&self, generation: u64) -> PathBuf {
@@ -1819,5 +1878,30 @@ mod tests {
         assert_eq!(persisted.lineage_depth, Some(0));
         assert_eq!(persisted.effective_lr, Some(cfg.training.learning_rate));
         assert_eq!(persisted.effective_epochs, Some(cfg.training.epochs));
+    }
+
+    #[test]
+    fn diversity_guard_draws_extra_mini_wave_when_replay_insufficient() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = test_config(dir.path());
+        cfg.data.min_unique_train_tasks = 2;
+        cfg.data.min_batch_items = 0;
+        let hw = test_hw();
+        write_tasks_jsonl(
+            &cfg.data.train_tasks,
+            &[make_task("t0"), make_task("t1"), make_task("t2")],
+        );
+        write_tasks_jsonl(&cfg.data.eval_tasks, &[make_task("t0"), make_task("t1")]);
+
+        let engine = MockInferenceEngine::with_regress(None, false);
+        let verifier = StubJsonVerifier;
+        let orch = Orchestrator::new(&cfg, &hw, &engine, &verifier).unwrap();
+
+        let summary = orch.run_step(Some(1)).unwrap();
+        assert!(
+            summary.curation.fresh_unique_tasks >= 2,
+            "expected >= 2 fresh unique tasks, got {}",
+            summary.curation.fresh_unique_tasks
+        );
     }
 }

@@ -624,6 +624,8 @@ fn step_summary_json(summary: &StepSummary) -> serde_json::Value {
             "total_rollouts": summary.curation.total_rollouts,
             "hard_pass_rollouts": summary.curation.hard_pass_rollouts,
             "replay_added": summary.curation.replay_added,
+            "fresh_unique_tasks": summary.curation.fresh_unique_tasks,
+            "replay_unique_tasks": summary.curation.replay_unique_tasks,
         },
         "train_metrics": summary.train_metrics,
         "decision": summary.decision,
