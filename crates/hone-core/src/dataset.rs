@@ -278,7 +278,9 @@ fn map_gsm8k_row(row: &Value, default_id: &str) -> Option<Task> {
     Some(Task {
         id: default_id.to_string(),
         domain: TaskDomain::Reasoning,
-        prompt: format!("{question}\nWrap your final numeric answer in <answer>...</answer>."),
+        prompt: format!(
+            "{question}\nSolve step by step and end with your final numeric answer in <answer>...</answer>."
+        ),
         system_prompt: None,
         messages: Vec::new(),
         tools: Vec::new(),
@@ -697,6 +699,11 @@ mod tests {
         let math_task =
             map_hf_row(&gsm, "gsm_0", TaskDomain::Reasoning, find_preset("math")).unwrap();
         assert_eq!(math_task.domain, TaskDomain::Reasoning);
+        assert!(math_task.prompt.contains(
+            "Solve step by step and end with your final numeric answer in <answer>...</answer>."
+        ));
+        assert_eq!(math_task.constraints.format, OutputFormat::ExactTag);
+        assert_eq!(math_task.constraints.exact_tag.as_deref(), Some("answer"));
         assert_eq!(
             math_task.constraints.expected_answer.as_deref(),
             Some("1072")
