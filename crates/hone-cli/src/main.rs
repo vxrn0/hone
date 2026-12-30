@@ -706,45 +706,65 @@ fn print_step_summary(summary: &StepSummary, json_out: bool) -> Result<()> {
     Ok(())
 }
 
+/// Writes `line` followed by a newline, returning `Ok(false)` on `BrokenPipe` so piped CLI
+/// commands exit cleanly instead of panicking.
+fn write_line_checked<W: Write>(writer: &mut W, line: &str) -> io::Result<bool> {
+    match writeln!(writer, "{line}") {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 fn cmd_ledger(config: Option<&Path>, json_out: bool) -> Result<()> {
     let (cfg, _) = load_config(config)?;
     let ledger = GenerationLedger::open(&cfg.work_dir)?;
     let active = ledger.read_active()?;
     let entries = ledger.read_entries()?;
+    let mut out = io::stdout().lock();
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "active": active,
-                "entries": entries,
-            }))?
-        );
+        let payload = serde_json::to_string_pretty(&json!({
+            "active": active,
+            "entries": entries,
+        }))?;
+        let _ = write_line_checked(&mut out, &payload)?;
         return Ok(());
     }
 
-    match active {
+    let ok = match active {
         Some(a) => {
-            println!(
+            let line = format!(
                 "Active: gen {} (adapter: {})",
                 a.generation,
                 a.adapter_path
                     .as_ref()
                     .map_or_else(|| "none".to_string(), |p| p.display().to_string())
             );
+            if !write_line_checked(&mut out, &line)? {
+                return Ok(());
+            }
             if let Some(hp) = &a.harness_state_path {
-                println!("  harness: {}", hp.display());
+                if !write_line_checked(&mut out, &format!("  harness: {}", hp.display()))? {
+                    return Ok(());
+                }
             }
             if let Some(sp) = &a.skills_snapshot_path {
-                println!("  skills:  {}", sp.display());
+                if !write_line_checked(&mut out, &format!("  skills:  {}", sp.display()))? {
+                    return Ok(());
+                }
             }
+            true
         }
-        None => println!("Active: none"),
+        None => write_line_checked(&mut out, "Active: none")?,
+    };
+    if !ok {
+        return Ok(());
     }
     if entries.is_empty() {
-        println!("Ledger is empty.");
+        let _ = write_line_checked(&mut out, "Ledger is empty.")?;
     } else {
         for e in entries {
-            println!(
+            let line = format!(
                 "  gen {} [{:?}] reward={:.3} pass={:.1}% notes={}",
                 e.generation,
                 e.status,
@@ -752,6 +772,9 @@ fn cmd_ledger(config: Option<&Path>, json_out: bool) -> Result<()> {
                 e.metrics.hard_pass_rate * 100.0,
                 e.notes
             );
+            if !write_line_checked(&mut out, &line)? {
+                return Ok(());
+            }
         }
     }
     Ok(())
@@ -986,16 +1009,21 @@ fn cmd_skills_list(config: Option<&Path>, show_all: bool, json_out: bool) -> Res
     } else {
         lib.active_skills().collect()
     };
+    let mut out = io::stdout().lock();
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&skills)?);
+        let payload = serde_json::to_string_pretty(&skills)?;
+        let _ = write_line_checked(&mut out, &payload)?;
         return Ok(());
     }
     if skills.is_empty() {
-        println!("No skills stored in {}.", path.display());
+        let _ = write_line_checked(
+            &mut out,
+            &format!("No skills stored in {}.", path.display()),
+        )?;
         return Ok(());
     }
     for skill in skills {
-        println!(
+        let line = format!(
             "  {} v{} [{:?}/{:?}] wins={}/{}  {}",
             skill.id,
             skill.version,
@@ -1005,6 +1033,9 @@ fn cmd_skills_list(config: Option<&Path>, show_all: bool, json_out: bool) -> Res
             skill.transfer_trials,
             skill.title
         );
+        if !write_line_checked(&mut out, &line)? {
+            return Ok(());
+        }
     }
     Ok(())
 }
@@ -1119,19 +1150,27 @@ fn cmd_review_list(config: Option<&Path>, json_out: bool) -> Result<()> {
     let (cfg, _) = load_config(config)?;
     let q_path = cfg.rlhf.resolved_queue_path(&cfg.work_dir);
     let items = ReviewQueue::load(&q_path)?;
+    let mut out = io::stdout().lock();
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&items)?);
+        let payload = serde_json::to_string_pretty(&items)?;
+        let _ = write_line_checked(&mut out, &payload)?;
         return Ok(());
     }
     if items.is_empty() {
-        println!("No pending review items in {}.", q_path.display());
+        let _ = write_line_checked(
+            &mut out,
+            &format!("No pending review items in {}.", q_path.display()),
+        )?;
         return Ok(());
     }
     for item in items {
-        println!(
+        let line = format!(
             "  {} [gen {} / {:?}] task={} rewards=({:.3}, {:.3})",
             item.id, item.generation, item.reason, item.task_id, item.reward_a, item.reward_b
         );
+        if !write_line_checked(&mut out, &line)? {
+            return Ok(());
+        }
     }
     Ok(())
 }
@@ -1381,5 +1420,29 @@ mod tests {
             scores[0],
             scores[1]
         );
+    }
+
+    #[test]
+    fn write_line_checked_handles_broken_pipe_and_other_errors() {
+        struct FailWriter(io::ErrorKind);
+        impl Write for FailWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(self.0, "simulated write failure"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut ok_buf = Vec::new();
+        assert!(write_line_checked(&mut ok_buf, "hello").unwrap());
+        assert_eq!(ok_buf, b"hello\n");
+
+        let mut pipe = FailWriter(io::ErrorKind::BrokenPipe);
+        assert!(!write_line_checked(&mut pipe, "hello").unwrap());
+
+        let mut denied = FailWriter(io::ErrorKind::PermissionDenied);
+        let err = write_line_checked(&mut denied, "hello").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }
