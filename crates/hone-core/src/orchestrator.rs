@@ -777,7 +777,7 @@ impl<'a> Orchestrator<'a> {
                     existing_train: &train_tasks,
                     existing_eval: &eval_tasks,
                     generation: gen_id,
-                    verify_samples: self.cfg.inference.samples_per_task.min(2),
+                    verify_samples: self.cfg.inference.samples_per_task.min(4),
                     filter_frontier: true,
                 },
                 &self.cfg.inference,

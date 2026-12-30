@@ -44,6 +44,10 @@ pub struct ProposeStats {
     pub dropped_invalid: usize,
     pub dropped_frontier: usize,
     #[serde(default)]
+    pub dropped_too_easy: usize,
+    #[serde(default)]
+    pub dropped_too_hard: usize,
+    #[serde(default)]
     pub dropped_gaming: usize,
 }
 
@@ -285,6 +289,17 @@ pub fn build_proposer_prompt(domain: TaskDomain, seed: Option<&Task>, index: usi
 /// Builds an evolution prompt that escalates a solved task into a harder verifiable variant.
 /// Preserves the `"Propose ONE novel"` phrasing for mock-engine compatibility.
 pub fn build_evolution_prompt(domain: TaskDomain, seed: &Task, index: usize) -> String {
+    build_evolution_prompt_with_escalation(domain, seed, index, false)
+}
+
+/// Builds an evolution prompt with optional extra difficulty-escalation guidance when prior
+/// proposals were dropped as too easy (`dropped_too_easy > dropped_too_hard`).
+pub fn build_evolution_prompt_with_escalation(
+    domain: TaskDomain,
+    seed: &Task,
+    index: usize,
+    escalate_difficulty: bool,
+) -> String {
     let schema_hint = match domain {
         TaskDomain::StrictIf => {
             r#"Return ONLY a JSON object: {"prompt":"...","required_keys":["key1","key2"]}. Add stricter schema requirements or nested constraints."#
@@ -299,8 +314,13 @@ pub fn build_evolution_prompt(domain: TaskDomain, seed: &Task, index: usize) -> 
             r#"Return ONLY a JSON object: {"prompt":"...","tools":[{"name":"tool_name","description":"...","parameters":{"type":"object","properties":{}},"mock_result":"{...}"}],"required_tools":["tool_name"],"must_contain":["..."]}. Require deterministic multi-step tool usage."#
         }
     };
+    let escalation_note = if escalate_difficulty {
+        "\nPrior proposals were too easy (100% solved). Increase difficulty substantially with multi-step logic, stricter edge cases, or combined constraints so baseline attempts fail at least half the time."
+    } else {
+        ""
+    };
     format!(
-        "Propose ONE novel evolved (harder multi-step or edge-case) task #{index} for domain {domain:?}.\nBase task to escalate:\n{}\n\n{schema_hint}",
+        "Propose ONE novel evolved (harder multi-step or edge-case) task #{index} for domain {domain:?}.\nBase task to escalate:\n{}\n{escalation_note}\n{schema_hint}",
         seed.prompt
     )
 }
@@ -547,7 +567,8 @@ pub fn propose_tasks(
                 req.seed_tasks
             };
             let seed = &pool[attempt % pool.len()];
-            build_evolution_prompt(req.domain, seed, attempt + 1)
+            let escalate = stats.dropped_too_easy > stats.dropped_too_hard;
+            build_evolution_prompt_with_escalation(req.domain, seed, attempt + 1, escalate)
         } else {
             let seed = (!req.seed_tasks.is_empty())
                 .then(|| &req.seed_tasks[attempt % req.seed_tasks.len()]);
@@ -629,7 +650,12 @@ pub fn propose_tasks(
                 passes > 0
             };
             if !keep {
-                stats.dropped_frontier += 1;
+                if passes == 0 {
+                    stats.dropped_too_hard += 1;
+                } else {
+                    stats.dropped_too_easy += 1;
+                }
+                stats.dropped_frontier = stats.dropped_too_easy + stats.dropped_too_hard;
                 continue;
             }
         }
@@ -802,5 +828,175 @@ mod tests {
         .unwrap();
         assert!(res.tasks.is_empty());
         assert!(res.stats.dropped_gaming >= 1);
+    }
+
+    #[test]
+    fn frontier_split_tracks_easy_hard_and_escalates_evolve_prompt() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        struct RecordingProposerEngine {
+            seq: AtomicUsize,
+            saw_escalation: Mutex<bool>,
+        }
+        impl InferenceEngine for RecordingProposerEngine {
+            fn name(&self) -> &str {
+                "recording_proposer"
+            }
+            fn lora_capability(&self) -> crate::inference::LoraCapability {
+                crate::inference::LoraCapability::None
+            }
+            fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+            fn generate(
+                &self,
+                req: &GenerateRequest,
+            ) -> Result<crate::inference::GenerateResponse> {
+                if req.prompt.contains("Prior proposals were too easy") {
+                    *self
+                        .saw_escalation
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = true;
+                }
+                let idx = self.seq.fetch_add(1, Ordering::Relaxed);
+                let raw_output = if req.task_id.starts_with("propose_") {
+                    format!(
+                        r#"{{"prompt":"Compute task variant number {idx} and return JSON.","required_keys":["ans"]}}"#
+                    )
+                } else {
+                    format!(r#"{{"ans":{}}}"#, req.sample_idx)
+                };
+                Ok(crate::inference::GenerateResponse {
+                    raw_output,
+                    tool_calls: Vec::new(),
+                    mean_logprob: None,
+                    token_ids: None,
+                    token_logprobs: None,
+                })
+            }
+        }
+
+        struct FixedPassVerifier {
+            mode: &'static str,
+        }
+        impl VerifierPipeline for FixedPassVerifier {
+            fn verify(&self, task: &Task, rollout: &Rollout) -> crate::types::VerificationReport {
+                let pass = match self.mode {
+                    "always" => true,
+                    "never" => false,
+                    _ => rollout.raw_output.contains(":0"),
+                };
+                crate::types::VerificationReport {
+                    task_id: task.id.clone(),
+                    overall_reward: if pass { 1.0 } else { 0.0 },
+                    hard_pass: pass,
+                    outcomes: Vec::new(),
+                    sub_metrics: Default::default(),
+                }
+            }
+        }
+
+        let seed = Task {
+            id: "seed_easy".into(),
+            domain: TaskDomain::StrictIf,
+            prompt: "Return JSON with key ans.".into(),
+            system_prompt: None,
+            messages: Vec::new(),
+            tools: Vec::new(),
+            constraints: Default::default(),
+            sandbox: None,
+            metadata: serde_json::Value::Null,
+        };
+
+        // Always-pass -> dropped_too_easy > 0, dropped_too_hard == 0, triggers escalation prompt.
+        let easy_engine = RecordingProposerEngine {
+            seq: AtomicUsize::new(0),
+            saw_escalation: Mutex::new(false),
+        };
+        let easy_res = propose_tasks(
+            &ProposeRequest {
+                count: 1,
+                domain: TaskDomain::StrictIf,
+                mode: ProposeMode::Evolve,
+                seed_tasks: std::slice::from_ref(&seed),
+                evolve_seeds: std::slice::from_ref(&seed),
+                existing_train: &[],
+                existing_eval: &[],
+                generation: 1,
+                verify_samples: 2,
+                filter_frontier: true,
+            },
+            &InferenceConfig::default(),
+            &easy_engine,
+            &FixedPassVerifier { mode: "always" },
+        )
+        .unwrap();
+        assert!(easy_res.stats.dropped_too_easy > 0);
+        assert_eq!(easy_res.stats.dropped_too_hard, 0);
+        assert_eq!(
+            easy_res.stats.dropped_frontier,
+            easy_res.stats.dropped_too_easy + easy_res.stats.dropped_too_hard
+        );
+        assert!(*easy_engine
+            .saw_escalation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()));
+
+        // Never-pass -> dropped_too_hard > 0, dropped_too_easy == 0.
+        let hard_engine = RecordingProposerEngine {
+            seq: AtomicUsize::new(100),
+            saw_escalation: Mutex::new(false),
+        };
+        let hard_res = propose_tasks(
+            &ProposeRequest {
+                count: 1,
+                domain: TaskDomain::StrictIf,
+                mode: ProposeMode::Evolve,
+                seed_tasks: std::slice::from_ref(&seed),
+                evolve_seeds: std::slice::from_ref(&seed),
+                existing_train: &[],
+                existing_eval: &[],
+                generation: 1,
+                verify_samples: 2,
+                filter_frontier: true,
+            },
+            &InferenceConfig::default(),
+            &hard_engine,
+            &FixedPassVerifier { mode: "never" },
+        )
+        .unwrap();
+        assert!(hard_res.stats.dropped_too_hard > 0);
+        assert_eq!(hard_res.stats.dropped_too_easy, 0);
+        assert_eq!(
+            hard_res.stats.dropped_frontier,
+            hard_res.stats.dropped_too_easy + hard_res.stats.dropped_too_hard
+        );
+
+        // Mixed 50% pass -> accepted, zero frontier drops.
+        let mixed_engine = RecordingProposerEngine {
+            seq: AtomicUsize::new(200),
+            saw_escalation: Mutex::new(false),
+        };
+        let mixed_res = propose_tasks(
+            &ProposeRequest {
+                count: 1,
+                domain: TaskDomain::StrictIf,
+                mode: ProposeMode::Scratch,
+                seed_tasks: &[],
+                evolve_seeds: &[],
+                existing_train: &[],
+                existing_eval: &[],
+                generation: 1,
+                verify_samples: 2,
+                filter_frontier: true,
+            },
+            &InferenceConfig::default(),
+            &mixed_engine,
+            &FixedPassVerifier { mode: "half" },
+        )
+        .unwrap();
+        assert_eq!(mixed_res.tasks.len(), 1);
+        assert_eq!(mixed_res.stats.dropped_frontier, 0);
     }
 }
