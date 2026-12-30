@@ -4,6 +4,7 @@ use anyhow::Result;
 
 use crate::config::HoneConfig;
 use crate::inference::{InferenceEngine, ToolExecutor};
+use crate::skills::SkillGenerationStats;
 use crate::types::{Rollout, Task, VerificationReport, VerifierPipeline};
 
 /// Result of running a single task rollout through a recursive harness driver.
@@ -37,6 +38,7 @@ pub struct HarnessEvolutionSummary {
     pub promoted_edits: usize,
     pub promoted_skills: usize,
     pub harness_version: u64,
+    pub skills_stats: Option<SkillGenerationStats>,
 }
 
 /// Boundary trait decoupling `hone-core` orchestration from the `hone-harness` crate.

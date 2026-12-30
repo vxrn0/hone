@@ -31,8 +31,8 @@ use crate::rlhf::{extract_ambiguous_pairs, PreferenceStore, ReviewQueue};
 use crate::search::run_search_rollout;
 use crate::setup::RuntimeManager;
 use crate::skills::{
-    distill_candidate_skill, evaluate_transfer_gate, inject_skills_into_task, SkillLibrary,
-    SkillStatus,
+    distill_candidate_skill, evaluate_transfer_gate, inject_skills_into_task, SkillGenerationStats,
+    SkillLibrary, SkillStatus,
 };
 use crate::types::{
     aggregate_reports, load_tasks_jsonl, AggregatedMetrics, ChatMessage, Rollout, Task,
@@ -49,6 +49,7 @@ pub struct StepSummary {
     pub baseline_metrics: AggregatedMetrics,
     pub candidate_metrics: AggregatedMetrics,
     pub propose_stats: Option<crate::proposer::ProposeStats>,
+    pub skills_stats: Option<SkillGenerationStats>,
     pub rlhf_enqueued: usize,
     pub rlhf_mixed: usize,
 }
@@ -876,6 +877,7 @@ impl<'a> Orchestrator<'a> {
         let mut prev_skills_snap: Option<PathBuf> = None;
         let mut cand_harness_snap: Option<PathBuf> = None;
         let mut cand_skills_snap: Option<PathBuf> = None;
+        let mut skills_stats: Option<SkillGenerationStats> = None;
         if let Some(harness) = self.harness {
             let (h_snap, s_snap) = harness.snapshot_initial(&gen_dir.join("pre_step"))?;
             prev_harness_snap = h_snap;
@@ -891,6 +893,7 @@ impl<'a> Orchestrator<'a> {
             })?;
             cand_harness_snap = evo.harness_snapshot_path;
             cand_skills_snap = evo.skills_snapshot_path;
+            skills_stats = evo.skills_stats;
         } else if let Some(lib) = skill_lib.as_mut() {
             if skills_path.is_file() {
                 let pre_snap = gen_dir.join("pre_step").join("skills_snapshot.jsonl");
@@ -902,6 +905,7 @@ impl<'a> Orchestrator<'a> {
             }
             let executor = DefaultToolExecutor::default();
             let mut promoted_any = 0usize;
+            let mut stats = SkillGenerationStats::default();
             for (task, samples) in &groups {
                 if promoted_any >= 2 {
                     break;
@@ -913,6 +917,7 @@ impl<'a> Orchestrator<'a> {
                 else {
                     continue;
                 };
+                stats.attempted += 1;
                 if let Some(mut candidate) = distill_candidate_skill(
                     task,
                     best_rollout,
@@ -921,6 +926,7 @@ impl<'a> Orchestrator<'a> {
                     &self.cfg.inference,
                     self.engine,
                 )? {
+                    stats.distilled += 1;
                     let heldout: Vec<Task> = train_tasks
                         .iter()
                         .filter(|t| t.id != task.id)
@@ -941,19 +947,25 @@ impl<'a> Orchestrator<'a> {
                         candidate.transfer_trials = outcome.evaluated_tasks as u64;
                         lib.upsert(candidate);
                         promoted_any += 1;
+                        stats.promoted += 1;
+                    } else {
+                        stats.rejected_transfer += 1;
                     }
                 }
             }
-            lib.prune(
+            stats.pruned = lib.prune(
                 gen_id,
                 self.cfg.skills.max_skills,
                 self.cfg.skills.stale_after_generations,
                 self.cfg.skills.min_transfer_win_rate,
             );
+            stats.active_total = lib.active_skills().count();
             lib.save_atomic(&skills_path)?;
             let snap = gen_dir.join("skills_snapshot.jsonl");
             lib.snapshot_to(&snap)?;
+            stats.write_json_atomic(&gen_dir.join("skills_stats.json"))?;
             cand_skills_snap = Some(snap);
+            skills_stats = Some(stats);
         }
 
         let rlhf_enqueued = if self.cfg.rlhf.enabled {
@@ -1245,6 +1257,7 @@ impl<'a> Orchestrator<'a> {
             baseline_metrics,
             candidate_metrics,
             propose_stats,
+            skills_stats,
             rlhf_enqueued,
             rlhf_mixed,
         })
@@ -2109,5 +2122,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn skills_stats_persisted_with_rejected_transfer_candidates() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = test_config(dir.path());
+        cfg.skills.enabled = true;
+        let hw = test_hw();
+        let tasks = [make_task("t0"), make_task("t1")];
+        write_tasks_jsonl(&cfg.data.train_tasks, &tasks);
+        write_tasks_jsonl(&cfg.data.eval_tasks, &tasks);
+
+        let engine = MockInferenceEngine::with_regress(None, false);
+        let verifier = StubJsonVerifier;
+        let orch = Orchestrator::new(&cfg, &hw, &engine, &verifier).unwrap();
+
+        let summary = orch.run_step(None).unwrap();
+        let stats = summary
+            .skills_stats
+            .expect("skills_stats should be populated when skills enabled");
+        assert!(stats.attempted >= 1);
+        assert!(stats.distilled >= 1);
+        assert!(stats.rejected_transfer >= 1);
+        assert_eq!(stats.promoted, 0);
+        assert_eq!(stats.active_total, 0);
+
+        let stats_path = cfg.work_dir.join("generations/gen_1/skills_stats.json");
+        assert!(stats_path.is_file());
+        let raw = std::fs::read_to_string(&stats_path).unwrap();
+        let persisted: SkillGenerationStats = serde_json::from_str(&raw).unwrap();
+        assert_eq!(persisted, stats);
     }
 }

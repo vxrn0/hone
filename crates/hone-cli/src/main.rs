@@ -632,6 +632,7 @@ fn step_summary_json(summary: &StepSummary) -> serde_json::Value {
         "baseline_metrics": summary.baseline_metrics,
         "candidate_metrics": summary.candidate_metrics,
         "propose_stats": summary.propose_stats,
+        "skills_stats": summary.skills_stats,
         "rlhf_enqueued": summary.rlhf_enqueued,
         "rlhf_mixed": summary.rlhf_mixed,
     })
@@ -682,6 +683,17 @@ fn print_step_summary(summary: &StepSummary, json_out: bool) -> Result<()> {
                 ps.dropped_frontier,
                 ps.dropped_too_easy,
                 ps.dropped_too_hard
+            );
+        }
+        if let Some(ss) = &summary.skills_stats {
+            println!(
+                "  skills:   promoted={}/{} (distilled={}, rejected_transfer={}, pruned={}, active={})",
+                ss.promoted,
+                ss.attempted,
+                ss.distilled,
+                ss.rejected_transfer,
+                ss.pruned,
+                ss.active_total
             );
         }
         if summary.rlhf_enqueued > 0 || summary.rlhf_mixed > 0 {
