@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{HoneConfig, InferenceBackendKind, TrainerAlgorithm, TrainerBackend};
 use crate::hardware::{detect_hardware, AcceleratorKind, HardwareProfile};
+use crate::inference::profiles_gguf::{
+    context_per_slot_warning, has_kv_unified_flag, parse_llama_parallel_slots,
+};
 use crate::setup::build_setup_plan;
 use crate::tiering::plan_memory_tiers;
 
@@ -152,6 +155,9 @@ pub fn run_doctor_with_profile(cfg: &HoneConfig, hw: &HardwareProfile) -> Doctor
     if resolved_inference == InferenceBackendKind::OpenaiCompat {
         checks.push(check_api_endpoint(cfg));
     }
+    if resolved_inference == InferenceBackendKind::LlamaCpp {
+        checks.push(check_llama_ctx_per_slot(cfg));
+    }
 
     #[cfg(unix)]
     checks.push(check_disk_space(cfg));
@@ -280,6 +286,33 @@ fn check_api_endpoint(cfg: &HoneConfig) -> DoctorCheck {
                 )
             }
         }
+    }
+}
+
+fn check_llama_ctx_per_slot(cfg: &HoneConfig) -> DoctorCheck {
+    const NAME: &str = "llama_context_per_slot";
+    let extra_args = &cfg.inference.managed.extra_args;
+    let ctx = cfg.model.context_length;
+    if let Some(msg) = context_per_slot_warning(ctx, extra_args) {
+        DoctorCheck::warn(
+            NAME,
+            msg,
+            Some("increase model.context_length (e.g. slots * 3072) or add --kv-unified to inference.managed.extra_args"),
+        )
+    } else if has_kv_unified_flag(extra_args) {
+        DoctorCheck::ok(
+            NAME,
+            format!("llama-server uses --kv-unified with context_length={ctx}"),
+        )
+    } else {
+        let slots = parse_llama_parallel_slots(extra_args);
+        DoctorCheck::ok(
+            NAME,
+            format!(
+                "llama-server context_length={ctx} across {slots} slot(s) = {} tokens/slot",
+                ctx / slots
+            ),
+        )
     }
 }
 
@@ -759,6 +792,42 @@ training:
         assert_eq!(
             find_check(&report_empty_key, "api_endpoint").severity,
             CheckSeverity::Warn
+        );
+    }
+
+    #[test]
+    fn llama_context_per_slot_warns_and_passes_in_doctor() {
+        let mut cfg = HoneConfig::default();
+        cfg.inference.backend = InferenceBackendKind::LlamaCpp;
+        cfg.training.backend = TrainerBackend::Mock;
+        cfg.model.context_length = 4096;
+        cfg.inference.managed.extra_args = vec!["--parallel".to_string(), "4".to_string()];
+        let hw = make_hw("linux", "x86_64", vec![]);
+
+        let warn_report = run_doctor_with_profile(&cfg, &hw);
+        let warn_check = find_check(&warn_report, "llama_context_per_slot");
+        assert_eq!(warn_check.severity, CheckSeverity::Warn);
+        assert!(warn_check.message.contains("1024 tokens/slot"));
+        assert!(warn_check
+            .hint
+            .as_deref()
+            .is_some_and(|h| h.contains("--kv-unified")));
+
+        cfg.model.context_length = 12288;
+        let ok_report = run_doctor_with_profile(&cfg, &hw);
+        let ok_check = find_check(&ok_report, "llama_context_per_slot");
+        assert_eq!(ok_check.severity, CheckSeverity::Ok);
+        assert!(ok_check.message.contains("3072 tokens/slot"));
+
+        cfg.model.context_length = 4096;
+        cfg.inference
+            .managed
+            .extra_args
+            .push("--kv-unified".to_string());
+        let kvu_report = run_doctor_with_profile(&cfg, &hw);
+        assert_eq!(
+            find_check(&kvu_report, "llama_context_per_slot").severity,
+            CheckSeverity::Ok
         );
     }
 }

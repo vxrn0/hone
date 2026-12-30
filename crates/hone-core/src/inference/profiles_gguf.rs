@@ -15,6 +15,66 @@ pub fn require_gguf_model(cfg: &HoneConfig, engine: &str) -> Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 
+/// Minimum recommended context window per `llama-server` parallel slot.
+pub const MIN_RECOMMENDED_CTX_PER_SLOT: usize = 2048;
+
+/// Parses `--parallel <N>`, `--parallel=<N>`, `-np <N>`, or `-np=<N>` from `extra_args`.
+/// Returns the last valid value `> 0`, or `1` when absent.
+pub fn parse_llama_parallel_slots(extra_args: &[String]) -> usize {
+    let mut slots = 1usize;
+    let mut i = 0usize;
+    while i < extra_args.len() {
+        let arg = extra_args[i].as_str();
+        let candidate = if arg == "--parallel" || arg == "-np" {
+            let next = extra_args.get(i + 1).map(String::as_str);
+            i += 2;
+            next
+        } else if let Some(val) = arg
+            .strip_prefix("--parallel=")
+            .or_else(|| arg.strip_prefix("-np="))
+        {
+            i += 1;
+            Some(val)
+        } else {
+            i += 1;
+            None
+        };
+        if let Some(parsed) = candidate.and_then(|s| s.parse::<usize>().ok()) {
+            if parsed > 0 {
+                slots = parsed;
+            }
+        }
+    }
+    slots
+}
+
+/// Returns `true` when `extra_args` enables unified KV cache sharing across parallel slots.
+pub fn has_kv_unified_flag(extra_args: &[String]) -> bool {
+    extra_args.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--kv-unified" | "-kvu" | "--kv-unified=true" | "--kv-unified=1"
+        )
+    })
+}
+
+/// Returns a warning message when `llama-server` splits `context_length` across parallel slots
+/// to fewer than [`MIN_RECOMMENDED_CTX_PER_SLOT`] tokens per slot without `--kv-unified`.
+pub fn context_per_slot_warning(context_length: usize, extra_args: &[String]) -> Option<String> {
+    if has_kv_unified_flag(extra_args) {
+        return None;
+    }
+    let slots = parse_llama_parallel_slots(extra_args);
+    let ctx_per_slot = context_length / slots;
+    if ctx_per_slot < MIN_RECOMMENDED_CTX_PER_SLOT {
+        Some(format!(
+            "llama-server divides -c ({context_length}) across {slots} parallel slot(s) = {ctx_per_slot} tokens/slot (< {MIN_RECOMMENDED_CTX_PER_SLOT})"
+        ))
+    } else {
+        None
+    }
+}
+
 struct GgufLayout {
     engine: &'static str,
     default_bin: &'static str,
@@ -258,5 +318,44 @@ mod tests {
                 .split(' ')
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn parses_parallel_slots_and_warns_below_2048_per_slot() {
+        let s = |vals: &[&str]| vals.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+
+        assert_eq!(parse_llama_parallel_slots(&[]), 1);
+        assert_eq!(parse_llama_parallel_slots(&s(&["--parallel", "4"])), 4);
+        assert_eq!(parse_llama_parallel_slots(&s(&["--parallel=6"])), 6);
+        assert_eq!(parse_llama_parallel_slots(&s(&["-np", "3"])), 3);
+        assert_eq!(parse_llama_parallel_slots(&s(&["-np=2"])), 2);
+        // Last valid positive value wins; invalid/zero ignored.
+        assert_eq!(
+            parse_llama_parallel_slots(&s(&["--parallel", "4", "-np", "0", "--parallel=abc"])),
+            4
+        );
+        assert_eq!(
+            parse_llama_parallel_slots(&s(&["--parallel", "2", "-np", "5"])),
+            5
+        );
+
+        let p4 = s(&["--parallel", "4"]);
+        let warn = context_per_slot_warning(4096, &p4).expect("4096/4=1024 should warn");
+        assert!(warn.contains("1024 tokens/slot"));
+        assert!(warn.contains("4 parallel slot(s)"));
+
+        assert!(context_per_slot_warning(12288, &p4).is_none());
+        assert!(context_per_slot_warning(8192, &p4).is_none());
+
+        for flag in [
+            "--kv-unified",
+            "-kvu",
+            "--kv-unified=true",
+            "--kv-unified=1",
+        ] {
+            let args = s(&["--parallel", "4", flag]);
+            assert!(has_kv_unified_flag(&args));
+            assert!(context_per_slot_warning(4096, &args).is_none());
+        }
     }
 }
