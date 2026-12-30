@@ -81,6 +81,9 @@ pub fn run(job: &TrainJob) -> Result<TrainMetrics> {
         gguf_path,
         trainable_params: None,
         vram_saved_bytes: None,
+        effective_lr: Some(job.learning_rate),
+        effective_epochs: Some(job.epochs),
+        lineage_depth: None,
         duration_secs: start.elapsed().as_secs_f64(),
         notes: String::new(),
     };
@@ -118,6 +121,7 @@ mod tests {
             grad_accum_steps: 4,
             max_seq_len: 1024,
             kl_beta: 0.04,
+            weight_decay: 0.01,
             stream_layers: false,
             python_bin: None,
             tool_bin: None,

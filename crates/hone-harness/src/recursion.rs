@@ -13,7 +13,8 @@ use hone_core::inference::{
 };
 use hone_core::search::{compress_think_trace_with_engine, run_search_rollout};
 use hone_core::skills::{
-    distill_candidate_skill, evaluate_transfer_gate, SkillLibrary, SkillStatus,
+    distill_candidate_skill, evaluate_transfer_gate, SkillGenerationStats, SkillLibrary,
+    SkillStatus,
 };
 use hone_core::types::{
     split_think_and_answer, ChatMessage, Rollout, Task, TaskDomain, VerificationReport,
@@ -386,9 +387,9 @@ pub fn evolve_defaults(
     for (_, (wins, edit)) in counts {
         if wins >= promote_min_wins.max(1) {
             let candidate = next.apply_edit(edit);
-            if candidate != next {
+            if !candidate.content_eq(&next) {
                 next = candidate;
-                next.promoted_lessons.push(format!(
+                next.push_lesson_dedup(format!(
                     "g{generation} ({wins} wins): {:?} -> {}",
                     edit.kind,
                     edit.value.trim()
@@ -411,7 +412,8 @@ pub fn evolve_defaults(
 }
 
 /// Promotes recurring winning edits only after passing a held-out check on `heldout_train_tasks`
-/// with zero regressions (never touching `eval_tasks`).
+/// with zero regressions and strict improvement exceeding `cfg.harness.min_heldout_delta`
+/// (never touching `eval_tasks`).
 #[allow(clippy::too_many_arguments)]
 pub fn evolve_defaults_gated(
     base_state: &HarnessState,
@@ -452,7 +454,7 @@ pub fn evolve_defaults_gated(
             continue;
         }
         let candidate = next.apply_edit(edit);
-        if candidate == next {
+        if candidate.content_eq(&next) {
             continue;
         }
 
@@ -484,9 +486,9 @@ pub fn evolve_defaults_gated(
         }
 
         let mean_delta = delta_sum / (check_tasks.len() as f64);
-        if regressed == 0 && mean_delta >= -1e-6 {
+        if regressed == 0 && delta_sum > cfg.harness.min_heldout_delta {
             next = candidate;
-            next.promoted_lessons.push(format!(
+            next.push_lesson_dedup(format!(
                 "g{generation} ({wins} wins, heldout={mean_delta:+.3}): {:?} -> {}",
                 edit.kind,
                 edit.value.trim()
@@ -722,12 +724,13 @@ impl HarnessDriver for RecursiveHarness {
         next_state.snapshot_to(&harness_snapshot)?;
 
         let mut promoted_skills = 0usize;
-        let skills_snapshot_path = if req.cfg.skills.enabled {
+        let (skills_snapshot_path, skills_stats) = if req.cfg.skills.enabled {
             let executor = DefaultToolExecutor::default();
             let mut skills_guard = self.skills.lock().unwrap_or_else(|e| e.into_inner());
             for (used_ids, passed) in &usage_log {
                 skills_guard.record_usage(used_ids, req.generation, *passed);
             }
+            let mut stats = SkillGenerationStats::default();
             for (task, samples) in req.groups {
                 if promoted_skills >= 2 {
                     break;
@@ -739,6 +742,7 @@ impl HarnessDriver for RecursiveHarness {
                 else {
                     continue;
                 };
+                stats.attempted += 1;
                 if let Some(mut candidate) = distill_candidate_skill(
                     task,
                     best_rollout,
@@ -747,6 +751,7 @@ impl HarnessDriver for RecursiveHarness {
                     &req.cfg.inference,
                     req.engine,
                 )? {
+                    stats.distilled += 1;
                     let heldout: Vec<Task> = req
                         .heldout_train_tasks
                         .iter()
@@ -775,21 +780,26 @@ impl HarnessDriver for RecursiveHarness {
                             state_guard.snapshot_to(&harness_snapshot)?;
                         }
                         promoted_skills += 1;
+                        stats.promoted += 1;
+                    } else {
+                        stats.rejected_transfer += 1;
                     }
                 }
             }
-            skills_guard.prune(
+            stats.pruned = skills_guard.prune(
                 req.generation,
                 req.cfg.skills.max_skills,
                 req.cfg.skills.stale_after_generations,
                 req.cfg.skills.min_transfer_win_rate,
             );
+            stats.active_total = skills_guard.active_skills().count();
             skills_guard.save_atomic(&self.skills_path)?;
             let snap = req.gen_dir.join("skills_snapshot.jsonl");
             skills_guard.snapshot_to(&snap)?;
-            Some(snap)
+            stats.write_json_atomic(&req.gen_dir.join("skills_stats.json"))?;
+            (Some(snap), Some(stats))
         } else {
-            None
+            (None, None)
         };
 
         Ok(HarnessEvolutionSummary {
@@ -798,6 +808,7 @@ impl HarnessDriver for RecursiveHarness {
             promoted_edits,
             promoted_skills,
             harness_version: next_state.version,
+            skills_stats,
         })
     }
 

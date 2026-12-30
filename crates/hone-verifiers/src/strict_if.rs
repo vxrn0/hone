@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use hone_core::config::StrictIfConfig;
-use hone_core::types::{OutputFormat, Rollout, Task, VerifierOutcome};
+use hone_core::types::{OutputFormat, Rollout, Task, TaskDomain, VerifierOutcome};
 use regex::Regex;
 use serde_json::Value;
 
@@ -123,8 +123,14 @@ impl Verifier for StrictIfVerifier {
             }
             OutputFormat::ExactTag => {
                 let tag = c.exact_tag.as_deref().unwrap_or("answer");
+                let allow_leading_cot = task.domain == TaskDomain::Reasoning;
                 record(
-                    check_exact_tag(trimmed, tag, self.cfg.forbid_trailing_chatter),
+                    check_exact_tag(
+                        trimmed,
+                        tag,
+                        self.cfg.forbid_trailing_chatter,
+                        allow_leading_cot,
+                    ),
                     format!("invalid <{tag}> wrapper"),
                 );
             }
@@ -269,8 +275,20 @@ fn check_unified_diff(trimmed: &str) -> bool {
     false
 }
 
-fn check_exact_tag(trimmed: &str, tag: &str, forbid_chatter: bool) -> bool {
+fn check_exact_tag(
+    trimmed: &str,
+    tag: &str,
+    forbid_chatter: bool,
+    allow_leading_cot: bool,
+) -> bool {
     let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
+    if forbid_chatter && allow_leading_cot {
+        let Some(open_idx) = trimmed.rfind(&open) else {
+            return false;
+        };
+        let tail = &trimmed[open_idx + open.len()..];
+        return tail.contains(&close) && tail.ends_with(&close);
+    }
     let Some(open_idx) = trimmed.find(&open) else {
         return false;
     };
@@ -449,6 +467,61 @@ mod tests {
         );
         assert!(
             !v.evaluate(&t, &rollout("+++ b/f\n--- a/f\n@@ -1 +1 @@\n"))
+                .unwrap()
+                .passed
+        );
+    }
+
+    #[test]
+    fn exact_tag_allows_leading_cot_only_for_reasoning() {
+        let v = StrictIfVerifier::new(StrictIfConfig {
+            forbid_trailing_chatter: true,
+            ..Default::default()
+        });
+        let constraints = TaskConstraints {
+            format: OutputFormat::ExactTag,
+            exact_tag: Some("answer".into()),
+            ..Default::default()
+        };
+
+        let mut reasoning = task("What is 9 + 9?", constraints.clone());
+        reasoning.domain = TaskDomain::Reasoning;
+        assert!(
+            v.evaluate(
+                &reasoning,
+                &rollout("Step 1: 9 + 9 = 18.\n<answer>18</answer>")
+            )
+            .unwrap()
+            .passed
+        );
+        assert!(
+            !v.evaluate(&reasoning, &rollout("<answer>18</answer> extra text"))
+                .unwrap()
+                .passed
+        );
+        assert!(
+            !v.evaluate(&reasoning, &rollout("Step 1: <answer>18</answer> trailing"))
+                .unwrap()
+                .passed
+        );
+        assert!(
+            !v.evaluate(&reasoning, &rollout("<answer>18</answer> extra <answer>"))
+                .unwrap()
+                .passed
+        );
+
+        let mut strict_if = task("Wrap the answer", constraints);
+        strict_if.domain = TaskDomain::StrictIf;
+        assert!(
+            !v.evaluate(
+                &strict_if,
+                &rollout("Step 1: 9 + 9 = 18.\n<answer>18</answer>")
+            )
+            .unwrap()
+            .passed
+        );
+        assert!(
+            v.evaluate(&strict_if, &rollout("<answer>18</answer>"))
                 .unwrap()
                 .passed
         );

@@ -62,6 +62,7 @@ def main() -> None:
         gradient_accumulation_steps=spec["grad_accum_steps"],
         num_train_epochs=spec["epochs"],
         learning_rate=spec["learning_rate"],
+        weight_decay=spec.get("weight_decay", 0.01),
         logging_steps=1,
         report_to="none",
     )
@@ -227,6 +228,7 @@ pub fn build_worker_spec(job: &TrainJob, dataset_path: &Path) -> Result<Value> {
         "grad_accum_steps": job.grad_accum_steps,
         "max_seq_len": job.max_seq_len,
         "kl_beta": job.kl_beta,
+        "weight_decay": job.weight_decay,
     }))
 }
 
@@ -284,6 +286,9 @@ pub fn run(job: &TrainJob) -> Result<TrainMetrics> {
         gguf_path,
         trainable_params: None,
         vram_saved_bytes: None,
+        effective_lr: Some(job.learning_rate),
+        effective_epochs: Some(job.epochs),
+        lineage_depth: None,
         duration_secs: start.elapsed().as_secs_f64(),
         notes: String::new(),
     };
@@ -327,6 +332,7 @@ mod tests {
             grad_accum_steps: 4,
             max_seq_len: 4096,
             kl_beta: 0.04,
+            weight_decay: 0.02,
             stream_layers: false,
             python_bin: None,
             tool_bin: None,
@@ -345,6 +351,7 @@ mod tests {
         assert_eq!(rft_spec["algorithm"], "rft");
         assert_eq!(rft_spec["load_in_4bit"], true);
         assert_eq!(rft_spec["lora_rank"], 16);
+        assert_eq!(rft_spec["weight_decay"], 0.02);
         assert_eq!(rft_spec["model"], "Qwen/Qwen2.5-7B-Instruct");
 
         let dpo_job = sample_job(dir.path(), TrainAlgorithm::Dpo, QuantizationKind::None);

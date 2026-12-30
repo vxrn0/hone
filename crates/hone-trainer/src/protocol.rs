@@ -95,6 +95,12 @@ pub struct BatchItem {
     pub token_logprobs: Option<Vec<f64>>,
     #[serde(default)]
     pub group_id: Option<String>,
+    #[serde(default = "default_item_weight")]
+    pub weight: f64,
+}
+
+fn default_item_weight() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -187,6 +193,10 @@ fn default_kl_beta() -> f64 {
     0.04
 }
 
+fn default_weight_decay() -> f64 {
+    0.01
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrainJob {
     pub backend: TrainerBackend,
@@ -223,6 +233,8 @@ pub struct TrainJob {
     pub max_seq_len: usize,
     #[serde(default = "default_kl_beta")]
     pub kl_beta: f64,
+    #[serde(default = "default_weight_decay")]
+    pub weight_decay: f64,
     #[serde(default)]
     pub stream_layers: bool,
     #[serde(default)]
@@ -249,6 +261,12 @@ pub struct TrainMetrics {
     pub trainable_params: Option<u64>,
     #[serde(default)]
     pub vram_saved_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_lr: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_epochs: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage_depth: Option<usize>,
     #[serde(default)]
     pub duration_secs: f64,
     #[serde(default)]
@@ -399,6 +417,7 @@ mod tests {
             grad_accum_steps: 4,
             max_seq_len: 4096,
             kl_beta: 0.04,
+            weight_decay: 0.01,
             stream_layers: false,
             python_bin: None,
             tool_bin: None,
@@ -482,6 +501,9 @@ mod tests {
             gguf_path: None,
             trainable_params: Some(1024),
             vram_saved_bytes: None,
+            effective_lr: None,
+            effective_epochs: None,
+            lineage_depth: None,
             duration_secs: 1.25,
             notes: "ok".to_string(),
         };

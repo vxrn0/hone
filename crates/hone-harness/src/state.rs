@@ -291,15 +291,19 @@ impl HarnessState {
         if value.is_empty() {
             return next;
         }
+        let norm_val = normalize_dedup_text(value);
+        let mut changed = false;
         match edit.kind {
             HarnessEditKind::SystemPromptHint => {
-                if !next.system_prompt_prefix.contains(value) {
-                    let mut lines: Vec<&str> = next
-                        .system_prompt_prefix
-                        .lines()
-                        .map(str::trim)
-                        .filter(|l| !l.is_empty())
-                        .collect();
+                let mut lines: Vec<&str> = next
+                    .system_prompt_prefix
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                let already_present = lines.iter().any(|l| normalize_dedup_text(l) == norm_val)
+                    || normalize_dedup_text(&next.system_prompt_prefix).contains(&norm_val);
+                if !already_present {
                     lines.push(value);
                     while lines.len() > MAX_PREFIX_LINES
                         || lines.join("\n").len() > MAX_PREFIX_CHARS
@@ -311,11 +315,17 @@ impl HarnessState {
                     }
                     let joined = lines.join("\n");
                     next.system_prompt_prefix = joined.chars().take(MAX_PREFIX_CHARS).collect();
+                    changed = true;
                 }
             }
             HarnessEditKind::AddSkill => {
-                if !next.active_skill_ids.iter().any(|id| id == value) {
+                if !next
+                    .active_skill_ids
+                    .iter()
+                    .any(|id| normalize_dedup_text(id) == norm_val)
+                {
                     next.active_skill_ids.push(value.to_string());
+                    changed = true;
                 }
             }
             HarnessEditKind::ToolPolicyHint => {
@@ -326,21 +336,64 @@ impl HarnessState {
                     .unwrap_or("default")
                     .to_string();
                 let entry = next.tool_policies.entry(tool).or_default();
-                entry.hint = Some(value.to_string());
+                let same = entry
+                    .hint
+                    .as_deref()
+                    .is_some_and(|h| normalize_dedup_text(h) == norm_val);
+                if !same {
+                    entry.hint = Some(value.to_string());
+                    changed = true;
+                }
             }
             HarnessEditKind::AdjustSearchBudget => {
                 if let Ok(n) = value.parse::<usize>() {
-                    next.search_budget.max_candidates = n.clamp(1, 16);
+                    let clamped = n.clamp(1, 16);
+                    if next.search_budget.max_candidates != clamped {
+                        next.search_budget.max_candidates = clamped;
+                        changed = true;
+                    }
                 }
             }
-            HarnessEditKind::AdjustReflection => match value.to_ascii_lowercase().as_str() {
-                "none" => next.reflection_strategy = ReflectionStrategy::None,
-                "contrastive" => next.reflection_strategy = ReflectionStrategy::Contrastive,
-                _ => next.reflection_strategy = ReflectionStrategy::Linear,
-            },
+            HarnessEditKind::AdjustReflection => {
+                let strat = match value.to_ascii_lowercase().as_str() {
+                    "none" => ReflectionStrategy::None,
+                    "contrastive" => ReflectionStrategy::Contrastive,
+                    _ => ReflectionStrategy::Linear,
+                };
+                if next.reflection_strategy != strat {
+                    next.reflection_strategy = strat;
+                    changed = true;
+                }
+            }
         }
-        next.updated_at = Utc::now();
+        if changed {
+            next.updated_at = Utc::now();
+        }
         next
+    }
+
+    /// Compares effective harness configuration ignoring metadata fields (`version`, `generation`,
+    /// `updated_at`, and `promoted_lessons`).
+    pub fn content_eq(&self, other: &Self) -> bool {
+        self.system_prompt_prefix == other.system_prompt_prefix
+            && self.active_skill_ids == other.active_skill_ids
+            && self.tool_policies == other.tool_policies
+            && self.search_budget == other.search_budget
+            && self.reflection_strategy == other.reflection_strategy
+    }
+
+    /// Appends `lesson` to `promoted_lessons` only if no existing entry has the same normalized payload.
+    pub fn push_lesson_dedup(&mut self, lesson: String) -> bool {
+        let key = lesson_dedup_key(&lesson);
+        if self
+            .promoted_lessons
+            .iter()
+            .any(|existing| lesson_dedup_key(existing) == key)
+        {
+            return false;
+        }
+        self.promoted_lessons.push(lesson);
+        true
     }
 
     /// Applies this harness state to a cloned `Task` without altering `prompt` or `messages`.
@@ -406,4 +459,16 @@ impl HarnessState {
         }
         (enriched, used_skill_ids)
     }
+}
+
+pub(crate) fn normalize_dedup_text(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn lesson_dedup_key(lesson: &str) -> String {
+    let payload = lesson.split_once(" -> ").map_or(lesson, |(_, after)| after);
+    normalize_dedup_text(payload)
 }

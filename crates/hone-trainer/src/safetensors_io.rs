@@ -331,6 +331,136 @@ pub fn save_adapter_safetensors(dir: &Path, weights: &LoraWeights) -> Result<Pat
     Ok(safetensors_path)
 }
 
+fn resolve_adapter_safetensors_path(dir_or_file: &Path) -> Result<(PathBuf, Option<&Path>)> {
+    if dir_or_file.is_file() {
+        if dir_or_file.extension().and_then(|e| e.to_str()) != Some("safetensors") {
+            bail!("expected .safetensors file: {}", dir_or_file.display());
+        }
+        return Ok((dir_or_file.to_path_buf(), dir_or_file.parent()));
+    }
+    if !dir_or_file.is_dir() {
+        bail!("adapter path does not exist: {}", dir_or_file.display());
+    }
+    for candidate in ["adapter_model.safetensors", "adapter.safetensors"] {
+        let path = dir_or_file.join(candidate);
+        if path.is_file() {
+            return Ok((path, Some(dir_or_file)));
+        }
+    }
+    bail!(
+        "no adapter_model.safetensors or adapter.safetensors found in {}",
+        dir_or_file.display()
+    );
+}
+
+/// Linearly interpolates two LoRA safetensors adapters in safe Rust:
+/// `W_merged = (1.0 - alpha) * W_prev + alpha * W_cand`.
+/// Rejects mismatched tensor keys, shapes, dtypes, and out-of-range `alpha`.
+pub fn merge_lora_adapters_linear(
+    prev_dir: &Path,
+    cand_dir: &Path,
+    out_dir: &Path,
+    alpha: f64,
+) -> Result<PathBuf> {
+    if !(alpha.is_finite() && alpha > 0.0 && alpha < 1.0) {
+        bail!("merge alpha must be finite and in (0.0, 1.0), got {alpha}");
+    }
+
+    let (prev_file, prev_cfg_dir) = resolve_adapter_safetensors_path(prev_dir)?;
+    let (cand_file, cand_cfg_dir) = resolve_adapter_safetensors_path(cand_dir)?;
+
+    let (prev_entries, _) = read_safetensors_header(&prev_file)?;
+    let (cand_entries, _) = read_safetensors_header(&cand_file)?;
+    if prev_entries.len() != cand_entries.len() {
+        bail!(
+            "cannot merge adapters with different tensor counts ({} vs {})",
+            prev_entries.len(),
+            cand_entries.len()
+        );
+    }
+    for (p, c) in prev_entries.iter().zip(cand_entries.iter()) {
+        if p.name != c.name {
+            bail!(
+                "cannot merge adapters with mismatched tensor names ('{}' vs '{}')",
+                p.name,
+                c.name
+            );
+        }
+        if p.shape != c.shape {
+            bail!(
+                "cannot merge tensor '{}' with mismatched shapes ({:?} vs {:?})",
+                p.name,
+                p.shape,
+                c.shape
+            );
+        }
+        if p.dtype != c.dtype {
+            bail!(
+                "cannot merge tensor '{}' with mismatched dtypes ('{}' vs '{}')",
+                p.name,
+                p.dtype,
+                c.dtype
+            );
+        }
+    }
+
+    let prev_tensors = read_safetensors_as_f32(&prev_file)?;
+    let cand_tensors = read_safetensors_as_f32(&cand_file)?;
+    let one_minus_alpha = 1.0 - alpha;
+
+    let mut merged = BTreeMap::new();
+    for (name, prev_t) in prev_tensors {
+        let cand_t = cand_tensors
+            .get(&name)
+            .with_context(|| format!("missing tensor '{name}' in candidate adapter"))?;
+        if prev_t.data.len() != cand_t.data.len() {
+            bail!(
+                "tensor '{name}' element count mismatch ({} vs {})",
+                prev_t.data.len(),
+                cand_t.data.len()
+            );
+        }
+        let mut data = Vec::with_capacity(prev_t.data.len());
+        for (&pv, &cv) in prev_t.data.iter().zip(cand_t.data.iter()) {
+            let val = (one_minus_alpha * (pv as f64) + alpha * (cv as f64)) as f32;
+            if !val.is_finite() {
+                bail!("merged tensor '{name}' produced non-finite value {val}");
+            }
+            data.push(val);
+        }
+        merged.insert(
+            name,
+            F32Tensor {
+                shape: prev_t.shape,
+                data,
+            },
+        );
+    }
+
+    let out_file = out_dir.join("adapter_model.safetensors");
+    let metadata = BTreeMap::from([
+        ("format".to_string(), "pt".to_string()),
+        ("hone_merge_alpha".to_string(), format!("{alpha}")),
+    ]);
+    write_safetensors_f32(&out_file, &merged, Some(&metadata))?;
+
+    let cfg_src = cand_cfg_dir
+        .map(|d| d.join("adapter_config.json"))
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            prev_cfg_dir
+                .map(|d| d.join("adapter_config.json"))
+                .filter(|p| p.is_file())
+        });
+    if let Some(src) = cfg_src {
+        let bytes = fs::read(&src)
+            .with_context(|| format!("failed to read adapter config {}", src.display()))?;
+        write_atomic_bytes(&out_dir.join("adapter_config.json"), &bytes)?;
+    }
+
+    Ok(out_file)
+}
+
 /// Discover sorted `.safetensors` shard paths from a single file, an index JSON, or a directory.
 pub fn discover_shards(path: &Path) -> Result<Vec<PathBuf>> {
     if path.is_file() {
@@ -625,5 +755,75 @@ mod tests {
         assert_eq!(plan.frozen_mmap.len(), 1);
         assert_eq!(plan.vram_saved_bytes, 64);
         assert_eq!(plan.lora_targets, vec!["q_proj".to_string()]);
+    }
+
+    #[test]
+    fn merge_lora_adapters_linear_interpolates_and_validates() {
+        let dir = tempfile::tempdir().unwrap();
+        let prev_dir = dir.path().join("prev");
+        let cand_dir = dir.path().join("cand");
+        let out_dir = dir.path().join("merged");
+
+        let mk = |vals: Vec<f32>, shape: Vec<usize>| LoraWeights {
+            rank: 2,
+            alpha: 4.0,
+            base_model: "org/model".to_string(),
+            target_modules: vec!["q_proj".to_string()],
+            tensors: BTreeMap::from([(
+                "base_model.model.layers.0.self_attn.q_proj.lora_A.weight".to_string(),
+                F32Tensor { shape, data: vals },
+            )]),
+        };
+
+        save_adapter_safetensors(&prev_dir, &mk(vec![1.0, 2.0, -4.0, 0.0], vec![2, 2])).unwrap();
+        save_adapter_safetensors(&cand_dir, &mk(vec![3.0, 6.0, 0.0, 4.0], vec![2, 2])).unwrap();
+
+        let merged_path = merge_lora_adapters_linear(&prev_dir, &cand_dir, &out_dir, 0.25).unwrap();
+        assert_eq!(merged_path, out_dir.join("adapter_model.safetensors"));
+        assert!(out_dir.join("adapter_config.json").is_file());
+        let loaded = read_safetensors_as_f32(&merged_path).unwrap();
+        let got = &loaded["base_model.model.layers.0.self_attn.q_proj.lora_A.weight"].data;
+        assert_eq!(got, &vec![1.5, 3.0, -3.0, 1.0]);
+
+        // Reject out-of-range alpha.
+        assert!(merge_lora_adapters_linear(&prev_dir, &cand_dir, &out_dir, 0.0).is_err());
+        assert!(merge_lora_adapters_linear(&prev_dir, &cand_dir, &out_dir, 1.0).is_err());
+
+        // Reject mismatched shape.
+        let bad_shape = dir.path().join("bad_shape");
+        save_adapter_safetensors(&bad_shape, &mk(vec![1.0, 2.0], vec![1, 2])).unwrap();
+        assert!(merge_lora_adapters_linear(&prev_dir, &bad_shape, &out_dir, 0.5).is_err());
+
+        // Reject mismatched dtype (F16 vs F32).
+        let bad_dtype = dir.path().join("bad_dtype");
+        let header = serde_json::to_vec(&json!({
+            "base_model.model.layers.0.self_attn.q_proj.lora_A.weight": {
+                "dtype": "F16",
+                "shape": [2, 2],
+                "data_offsets": [0, 8]
+            }
+        }))
+        .unwrap();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        raw.extend_from_slice(&header);
+        for _ in 0..4 {
+            raw.extend_from_slice(&0x3C00u16.to_le_bytes());
+        }
+        write_atomic_bytes(&bad_dtype.join("adapter_model.safetensors"), &raw).unwrap();
+        assert!(merge_lora_adapters_linear(&prev_dir, &bad_dtype, &out_dir, 0.5).is_err());
+
+        // Reject mismatched tensor key sets.
+        let bad_keys = dir.path().join("bad_keys");
+        let mut other = mk(vec![1.0, 2.0, 3.0, 4.0], vec![2, 2]);
+        other.tensors.insert(
+            "base_model.model.layers.0.self_attn.v_proj.lora_A.weight".to_string(),
+            F32Tensor {
+                shape: vec![2, 2],
+                data: vec![0.0; 4],
+            },
+        );
+        save_adapter_safetensors(&bad_keys, &other).unwrap();
+        assert!(merge_lora_adapters_linear(&prev_dir, &bad_keys, &out_dir, 0.5).is_err());
     }
 }

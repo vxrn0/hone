@@ -14,6 +14,7 @@ use crate::hardware::AcceleratorKind;
 const GITHUB_API_TIMEOUT: Duration = Duration::from_secs(60);
 const GITHUB_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const GITHUB_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(1800);
+const DOWNLOAD_PROGRESS_STEP_BYTES: u64 = 50 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -177,6 +178,34 @@ pub fn select_companion_runtime_asset<'a>(
     })
 }
 
+fn copy_with_progress<R: io::Read, W: io::Write, F: FnMut(u64)>(
+    reader: &mut R,
+    writer: &mut W,
+    step_bytes: u64,
+    mut on_progress: F,
+) -> io::Result<u64> {
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    let mut next_report = step_bytes;
+    loop {
+        let read = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        writer.write_all(&buf[..read])?;
+        total = total.saturating_add(read as u64);
+        if step_bytes > 0 {
+            while total >= next_report {
+                on_progress(next_report);
+                next_report = next_report.saturating_add(step_bytes);
+            }
+        }
+    }
+    Ok(total)
+}
+
 fn download_and_verify_asset(
     agent: &ureq::Agent,
     asset: &GithubAsset,
@@ -189,8 +218,22 @@ fn download_and_verify_asset(
         .with_context(|| format!("failed to download {}", asset.browser_download_url))?;
     let mut archive_file = fs::File::create(dest_path)
         .with_context(|| format!("failed to create {}", dest_path.display()))?;
-    io::copy(&mut dl_resp.body_mut().as_reader(), &mut archive_file)
-        .with_context(|| format!("failed to write downloaded archive {}", asset.name))?;
+    let total = copy_with_progress(
+        &mut dl_resp.body_mut().as_reader(),
+        &mut archive_file,
+        DOWNLOAD_PROGRESS_STEP_BYTES,
+        |bytes| {
+            eprintln!(
+                "  downloading {}: {} MB...",
+                asset.name,
+                bytes / (1024 * 1024)
+            );
+        },
+    )
+    .with_context(|| format!("failed to write downloaded archive {}", asset.name))?;
+    if total >= DOWNLOAD_PROGRESS_STEP_BYTES {
+        eprintln!("  downloaded {} ({} MB)", asset.name, total / (1024 * 1024));
+    }
     drop(archive_file);
     verify_file_sha256(&asset.name, asset.digest.as_deref(), dest_path)
 }
@@ -927,6 +970,24 @@ mod tests {
         );
         assert!(
             select_companion_runtime_asset(&assets, &assets[0], ReleaseAssetKind::Basalt).is_none()
+        );
+    }
+
+    #[test]
+    fn copy_with_progress_copies_exact_bytes_and_reports_steps() {
+        let payload = vec![0x5Au8; 1024 * 1024 + 512];
+        let mut reader = io::Cursor::new(payload.as_slice());
+        let mut out = Vec::new();
+        let mut reports = Vec::new();
+        let copied = copy_with_progress(&mut reader, &mut out, 256 * 1024, |bytes| {
+            reports.push(bytes);
+        })
+        .unwrap();
+        assert_eq!(copied, payload.len() as u64);
+        assert_eq!(out, payload);
+        assert_eq!(
+            reports,
+            vec![256 * 1024, 512 * 1024, 768 * 1024, 1024 * 1024]
         );
     }
 }

@@ -83,6 +83,27 @@ pub struct TransferGateOutcome {
     pub reason: String,
 }
 
+/// Per-generation transfer-gate telemetry persisted to `skills_stats.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillGenerationStats {
+    pub attempted: usize,
+    pub distilled: usize,
+    pub rejected_transfer: usize,
+    pub promoted: usize,
+    pub pruned: usize,
+    pub active_total: usize,
+}
+
+impl SkillGenerationStats {
+    /// Atomically writes telemetry as pretty-printed JSON to `path`.
+    pub fn write_json_atomic(&self, path: &Path) -> Result<()> {
+        let mut json =
+            serde_json::to_string_pretty(self).context("failed to serialize skill stats JSON")?;
+        json.push('\n');
+        write_atomic_bytes(path, json.as_bytes())
+    }
+}
+
 /// Persistent episodic memory holding versioned, transfer-gated skills.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SkillLibrary {
@@ -1153,5 +1174,24 @@ mod tests {
         let helper = extract_candidate_skill(&code_task, &code_rollout, &report, 2).unwrap();
         assert_eq!(helper.kind, SkillKind::HelperScript);
         assert!(helper.content.contains("def add"));
+    }
+
+    #[test]
+    fn skill_generation_stats_write_json_atomic_roundtrips() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("gen_1").join("skills_stats.json");
+        let stats = SkillGenerationStats {
+            attempted: 4,
+            distilled: 3,
+            rejected_transfer: 2,
+            promoted: 1,
+            pruned: 0,
+            active_total: 1,
+        };
+        stats.write_json_atomic(&path).unwrap();
+        assert!(path.is_file());
+        let raw = fs::read_to_string(&path).unwrap();
+        let parsed: SkillGenerationStats = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed, stats);
     }
 }

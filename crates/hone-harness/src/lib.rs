@@ -349,4 +349,93 @@ mod tests {
             SkillLibrary::load(&hcfg.skills.resolved_library_path(&hcfg.work_dir)).unwrap();
         assert_eq!(reloaded.get("s_active").unwrap().last_used_generation, 5);
     }
+
+    #[test]
+    fn duplicate_hint_does_not_bump_version_and_strict_heldout_gate_rejects_tie() {
+        let edit1 = HarnessEdit {
+            kind: HarnessEditKind::SystemPromptHint,
+            value: "Use Strict   JSON".to_string(),
+            target_tool: None,
+            rationale: "r1".to_string(),
+        };
+        let edit_dup = HarnessEdit {
+            kind: HarnessEditKind::SystemPromptHint,
+            value: "use   strict json".to_string(),
+            target_tool: None,
+            rationale: "r2".to_string(),
+        };
+
+        let (s1, p1) = evolve_defaults(&HarnessState::default(), &[edit1], 1, 1);
+        assert_eq!(p1, 1);
+        assert_eq!(s1.version, 1);
+        assert_eq!(s1.promoted_lessons.len(), 1);
+
+        let (s2, p2) = evolve_defaults(&s1, &[edit_dup], 1, 2);
+        assert_eq!(p2, 0);
+        assert_eq!(s2.version, 1);
+        assert_eq!(s2.promoted_lessons.len(), 1);
+        assert_eq!(s2.system_prompt_prefix, "Use Strict   JSON");
+
+        // Constant engine produces heldout delta == 0.0 -> rejected under default min_heldout_delta > 0.
+        struct ConstantTieEngine;
+        impl InferenceEngine for ConstantTieEngine {
+            fn name(&self) -> &str {
+                "constant_tie"
+            }
+            fn lora_capability(&self) -> LoraCapability {
+                LoraCapability::None
+            }
+            fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+            fn generate(&self, _req: &GenerateRequest) -> Result<GenerateResponse> {
+                Ok(GenerateResponse {
+                    raw_output: "{\"ok\":true}".to_string(),
+                    tool_calls: Vec::new(),
+                    mean_logprob: None,
+                    token_ids: None,
+                    token_logprobs: None,
+                })
+            }
+        }
+
+        let mut cfg = HoneConfig::default();
+        cfg.harness.promote_min_wins = 1;
+        cfg.harness.min_heldout_delta = 1e-6;
+        let novel_edit = HarnessEdit {
+            kind: HarnessEditKind::SystemPromptHint,
+            value: "USE_STRICT_JSON".to_string(),
+            target_tool: None,
+            rationale: "tie check".to_string(),
+        };
+
+        let (tied_state, tied_promoted) = evolve_defaults_gated(
+            &HarnessState::default(),
+            std::slice::from_ref(&novel_edit),
+            &SkillLibrary::default(),
+            &[make_task("heldout_tie")],
+            &cfg,
+            1,
+            &ConstantTieEngine,
+            &JsonPassVerifier,
+        )
+        .unwrap();
+        assert_eq!(tied_promoted, 0);
+        assert_eq!(tied_state.version, 0);
+
+        // With HintSensitiveEngine (strictly improves heldout score), edit is promoted.
+        let (won_state, won_promoted) = evolve_defaults_gated(
+            &HarnessState::default(),
+            &[novel_edit],
+            &SkillLibrary::default(),
+            &[make_task("heldout_gain")],
+            &cfg,
+            2,
+            &HintSensitiveEngine,
+            &JsonPassVerifier,
+        )
+        .unwrap();
+        assert_eq!(won_promoted, 1);
+        assert_eq!(won_state.version, 1);
+    }
 }
